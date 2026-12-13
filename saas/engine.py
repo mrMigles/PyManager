@@ -276,7 +276,7 @@ class Engine:
         """Idempotently clean up partial launches as well as stopped apps."""
         await self._call("DELETE", f"containers/pm-{key}?force=1&v=1", (404,))
         if self.postgres:
-            await self._call("POST", f"networks/pm-{key}/disconnect", (404, 500),
+            await self._call("POST", f"networks/pm-{key}/disconnect", (403, 404, 409, 500),
                              json={"Container": self.postgres, "Force": True})
         await self._call("DELETE", f"networks/pm-{key}", (404,))
 

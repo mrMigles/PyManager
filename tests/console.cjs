@@ -22,6 +22,7 @@ const path = require("node:path");
     const data={account:{uid:123,tier:"pro",slots:10,cpu:.5,memory_mib:512,expires:now+86400},
       now,history,apps,operator:true,images:["demo"],egress:true,healthy:true,public:true,
       plans:{free:{slots:1,cpu:.25,memory_mib:256,seconds:10800,stars:0}}};
+    let rollbacks=0, syncs=0;
     await page.route("**/*",route=>{
       const req=route.request(), url=new URL(req.url());
       assert.equal(url.origin,"http://localhost");
@@ -37,14 +38,27 @@ const path = require("node:path");
       else if(p==="/v1/worker")json={capacity:10,active:3,failures:0,states:{running:3},users:1,last_ok:now,history:[]};
       else if(p==="/v1/apps"&&req.method()==="POST"){
         const spec=req.postDataJSON();
+        if(spec.git){
+          assert.deepEqual(spec,{name:"from-git",kind:"python",env:{},postgres:true,
+            git:{url:"https://github.com/me/bot/tree/main/app"},entry:"bot.py"});
+          json={...spec,id:"gitapp",state:"stopped",env_keys:[],postgres:true,
+            git:{url:"https://github.com/me/bot",branch:"main",path:"app"}};
+          apps.push(json);
+          return route.fulfill({json});
+        }
         assert.equal(spec.env.MODE,"test=1");
         assert.equal(spec.files["main.py"],"print(123)");
         json={...spec,id:"created",state:"stopped",env_keys:["MODE"]};
         apps.push(json);
       }else if(req.method()==="PATCH"){
-        assert.deepEqual(req.postDataJSON(),{name:"new-api",env:{MODE:null,LANG:"en"},port:8100});
+        assert.deepEqual(req.postDataJSON(),{name:"new-api",env:{MODE:null,LANG:"en"},port:8100,postgres:false});
         json=apps.at(-1);
-      }else if(p.endsWith("/logs"))json={logs:"<img src=x onerror=alert(1)> online"};
+      }else if(p.endsWith("/revisions"))json=[{revision:"a".repeat(24),created:now,note:"upload",current:true},
+        {revision:"b".repeat(24),created:now-60,note:"git",current:false}];
+      else if(p.endsWith("/rollback")){assert.deepEqual(req.postDataJSON(),{revision:"b".repeat(24)});rollbacks++;json=apps.at(-1)}
+      else if(p.endsWith("/sync")){syncs++;json=apps.at(-1)}
+      else if(req.method()==="DELETE"&&p.endsWith("/gitapp"))apps.pop();
+      else if(p.endsWith("/logs"))json={logs:"<img src=x onerror=alert(1)> online"};
       else if(p.endsWith("/start")){apps.at(-1).state="running";apps.at(-1).started=now}
       else if(req.method()==="DELETE"&&p.endsWith("/created"))apps.pop();
       else if(p!=="/v1/session")throw Error(p);
@@ -72,9 +86,28 @@ const path = require("node:path");
     await page.fill("#port","8100");
     await click("Save settings");
     await page.waitForSelector("#editor",{state:"hidden"});
+    await page.getByRole("heading",{name:"Versions"}).waitFor();
+    await click("Switch");
+    await page.waitForFunction(()=>document.querySelector("#toast")?.textContent.includes("version switched"));
+    assert.equal(rollbacks,1);
     await click("Start");
     await page.getByText("online",{exact:false}).first().waitFor();
     assert.equal(await page.locator("#log img").count(),0);
+    await click("Delete");
+    await page.waitForSelector("#query");
+    assert.equal(apps.length,4);
+    await click("＋ New application");
+    await page.fill("#name","from-git");
+    await page.selectOption("#origin","git");
+    assert(await page.locator("#sources").isHidden());
+    await page.fill("#gitUrl","https://github.com/me/bot/tree/main/app");
+    await page.fill("#entry","bot.py");
+    await page.check("#pg");
+    await click("Create application");
+    await page.getByText("Git · https://github.com/me/bot @ main /app").waitFor();
+    await click("Sync from Git");
+    await page.waitForFunction(()=>document.querySelector("#toast")?.textContent.includes("synced"));
+    assert.equal(syncs,1);
     await click("Delete");
     await page.waitForSelector("#query");
     assert.equal(apps.length,4);

@@ -1,1 +1,1 @@
-"""Multi-tenant PyManager service. Independent from the legacy script runner."""
+"""PyManager 2.0: Telegram bot, web console and API hosting apps in isolated containers."""

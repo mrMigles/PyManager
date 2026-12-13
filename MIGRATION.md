@@ -78,7 +78,7 @@ chmod 600 running.json pg.json
 cat running.json
 
 migrate() {
-  docker run --rm --network none --cap-drop ALL --cap-add CHOWN \
+  docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
     -e FULL_ACCESS_IDS="$OWNER_ID" -e PILOT_IDS="$OWNER_ID" \
     -v /srv/pymanager:/srv/pymanager \
     -v /root/volumes/py-manager:/legacy:ro \

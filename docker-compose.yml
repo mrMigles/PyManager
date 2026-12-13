@@ -74,8 +74,9 @@ services:
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
-    # CHOWN: hand each app's persistent /app directory to the unprivileged app user.
-    cap_add: [CHOWN]
+    # Hand each app's persistent /app folder to the unprivileged app user (CHOWN) and
+    # remove it on delete (DAC_OVERRIDE, FOWNER). The Docker socket is the real authority.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
     security_opt: ["no-new-privileges:true"]
     tmpfs: [/tmp]
     depends_on:
