@@ -43,7 +43,7 @@ class Fake:
     async def running(self):
         return self.active.copy()
 
-    async def logs(self, key):
+    async def logs(self, key, tail=60):
         return "private"
 
     async def stats(self, key):
@@ -597,3 +597,54 @@ async def test_bot_git_versions_and_api_routes(svc):
         assert back.json()["revision"] == revisions[0]["revision"]
         other = {"Authorization": "Bearer " + svc.accounts.rotate(2)}
         assert (await client.get(f"/v1/apps/{key}/revisions", headers=other)).status_code == 404
+
+
+async def test_bot_env_logs_and_dashboard_button(svc):
+    source = 'import os\nTOKEN = os.environ["BOT_TOKEN"]\nMODEL = os.getenv("MODEL", "x")\n'
+    key = (await svc.create(1, dict(SPEC, files={"main.py": source})))["id"]
+    await svc.action(1, key, "start")
+    cabinet = Cabinet(svc, "@support")
+    svc.dashboard_url = "https://example.org:8443/"
+    msg = SimpleNamespace(reply_text=AsyncMock(), text="/env " + key, document=None, successful_payment=None)
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=msg,
+                             effective_chat=SimpleNamespace(type="private", id=1),
+                             pre_checkout_query=None, callback_query=None, edited_message=None)
+    bot = SimpleNamespace(bot=AsyncMock())
+
+    async def send(text):
+        msg.text = text
+        update.callback_query = None
+        await cabinet.handle(update, bot)
+        return msg.reply_text.await_args
+
+    menu = await send("/env " + key)
+    assert "BOT_TOKEN = <not set>" in menu.args[0] and "MODEL = <not set>" in menu.args[0]
+    buttons = [b.callback_data for row in menu.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert f"envset {key} 0" in buttons and all(len(b.encode()) <= 64 for b in buttons)
+    await send(f"/envset {key} 0")
+    saved = await send("123456:secret-value")
+    assert "app restarted" in saved.args[0] and "secret-value" not in saved.args[0]
+    assert json.loads(svc.accounts.app(1, key)["spec"])["env"]["BOT_TOKEN"] == "123456:secret-value"
+    assert key in svc.engine.active
+    await send(f"/envadd {key}")
+    assert "Expected NAME=value" in (await send("not a pair")).args[0]
+    await send("MODEL=deepseek\nEXTRA=1")
+    await send(f"/envadd {key}")
+    await send("EXTRA=-")
+    assert json.loads(svc.accounts.app(1, key)["spec"])["env"] == {"BOT_TOKEN": "123456:secret-value",
+                                                                     "MODEL": "deepseek"}
+    logs = await send(f"/logs {key}")
+    assert "private" in logs.args[0]
+    buttons = [b.callback_data for row in logs.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert {"logsr " + key, "logsd " + key} <= set(buttons)
+    edit = AsyncMock()
+    update.callback_query = SimpleNamespace(answer=AsyncMock(), edit_message_text=edit, data="logsr " + key)
+    await cabinet.handle(update, bot)
+    assert "private" in edit.await_args.args[0]
+    update.callback_query = SimpleNamespace(answer=AsyncMock(), edit_message_text=edit, data="logsd " + key)
+    await cabinet.handle(update, bot)
+    assert bot.bot.send_document.await_args.kwargs["filename"] == "hello.log"
+    web = await send("/web")
+    url = web.kwargs["reply_markup"].inline_keyboard[0][0].url
+    assert url.startswith("https://example.org:8443/#login=")
+    assert svc.accounts.exchange(url.split("=", 1)[1], svc.now)

@@ -2,9 +2,11 @@
 import asyncio
 import hashlib
 import logging
+import re
 from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup, LabeledPrice, Update
+from telegram.error import BadRequest
 from telegram.ext import Application, TypeHandler
 
 from .accounts import Problem
@@ -12,9 +14,23 @@ from .engine import MAX_SOURCE, unpack
 from .service import Service
 
 
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASS|PWD|CREDENTIAL|AUTH", re.I)
+LOG_TEXT = 3500
+
+
 def keyboard(*rows) -> InlineKeyboardMarkup:
     """Convert rows of (title, action) pairs into callback buttons."""
     return InlineKeyboardMarkup([[Button(title, callback_data=data) for title, data in row] for row in rows])
+
+
+def shown(name: str, value: str | None, postgres: bool) -> str:
+    """Render one variable; values of secret-looking names are masked."""
+    if value is None:
+        return "auto (PostgreSQL)" if postgres and name.startswith("PG_") else "<not set>"
+    if SECRET_NAME.search(name) and len(value) > 4:
+        return value[:2] + "•" * 6 + f" ({len(value)} chars)"
+    return value
 
 
 class Cabinet:
@@ -27,6 +43,13 @@ class Cabinet:
             raise ValueError("TERMS_URL must use HTTPS")
         self.terms = terms
         self.version = hashlib.sha256(terms.encode()).hexdigest()[:16]
+        # Telegram user ID -> (app ID, variable or None for NAME=value input).
+        self.pending: dict[int, tuple[str, str | None]] = {}
+
+    def dashboard_url(self) -> str:
+        """Public console address: DASHBOARD_URL, else the API hostname."""
+        base = self.service.dashboard_url or (f"https://{self.service.api_host}/" if self.service.api_host else "")
+        return base if base.endswith("/") or not base else base + "/"
 
     async def handle(self, update: Update, context) -> None:
         """Handle authenticated Telegram updates, including checkout without a chat."""
@@ -73,6 +96,10 @@ class Cabinet:
             if msg.document and not cb:
                 await self._upload(uid, msg, context)
                 return
+            if not cb and msg.text and not msg.text.startswith("/") and uid in self.pending:
+                await self._env_input(uid, msg.text, msg.reply_text)
+                return
+            self.pending.pop(uid, None)
             parts = (cb.data if cb else msg.text or "/help").split()
             command, *args = parts or ["/help"]
             command = command.split("@")[0].lstrip("/")
@@ -82,17 +109,40 @@ class Cabinet:
                 command = "plans"
             if command in ("start", "menu", "list"):
                 await self._home(uid, render)
+            elif command == "cancel":
+                await reply("Cancelled.")
+            elif command == "env" and len(args) == 1:
+                await self._env_menu(uid, args[0], render)
+            elif command == "envset" and len(args) == 2 and args[1].isdigit():
+                app = self.service.view(self.accounts.app(uid, args[0]))
+                names = list(await self.service.environment(uid, args[0]))
+                if int(args[1]) >= len(names):
+                    raise Problem("The variable list changed. Open Env again.")
+                name = names[int(args[1])]
+                self.pending[uid] = (args[0], name)
+                await reply(f"Send a value for {name} in {app['name']}.\n"
+                            "Send - to remove it, /cancel to keep it."
+                            + ("\nThe app restarts to apply it." if app["started"] else ""))
+            elif command == "envadd" and len(args) == 1:
+                app = self.service.view(self.accounts.app(uid, args[0]))
+                self.pending[uid] = (args[0], None)
+                await reply(f"Send NAME=value for {app['name']}, one per line. "
+                            "NAME=- removes a variable. /cancel to stop.")
+            elif command in ("logs", "logsr", "logsd") and len(args) == 1:
+                await self._logs(uid, args[0], command, reply, cb, context)
             elif command == "paysupport":
                 await reply("Payment help and refunds: " + self.support)
             elif command == "terms":
                 await reply(self.terms or "Sales are disabled.")
             elif command == "web":
-                if not self.service.api_host:
-                    raise Problem("Use /token to sign in on the local dashboard.")
+                base = self.dashboard_url()
+                if not base:
+                    raise Problem("The dashboard has no public address. Set DASHBOARD_URL or API_HOST.")
                 ticket = self.accounts.ticket(uid, now)
-                await reply("Private sign-in link. Valid once for two minutes. Do not share it.\n"
-                            f"https://{self.service.api_host}/#login={ticket}",
-                            disable_web_page_preview=True, protect_content=True)
+                await reply("Web dashboard. The button signs you in once within two minutes. Do not forward it.",
+                            reply_markup=InlineKeyboardMarkup([[Button("Open dashboard",
+                                                                       url=f"{base}#login={ticket}")]]),
+                            protect_content=True)
             elif command == "token":
                 await reply("Save this API token privately. The previous token is invalid.\n"
                             + self.accounts.rotate(uid), protect_content=True)
@@ -154,16 +204,15 @@ class Cabinet:
                             for r in self.service.revisions(uid, key)]
                     await render("Versions, newest first. Choose one to switch to it. Files in /app are kept.",
                                  reply_markup=keyboard(*rows, [("Back", "show " + key)]))
-            elif command in ("show", "startapp", "stop", "restart", "logs", "stats", "remove", "delete") and len(args) == 1:
+            elif command in ("show", "startapp", "stop", "restart", "stats", "remove", "delete") and len(args) == 1:
                 key = args[0]
                 app = self.service.view(self.accounts.app(uid, key))
                 if command == "remove":
                     await render(f"Delete {app['name']} permanently with its source, versions, /app data"
                                  + (" and its PostgreSQL database" if app["postgres"] else "") + "?",
                                  reply_markup=keyboard([("Delete", "delete " + key), ("Cancel", "show " + key)]))
-                elif command in ("logs", "stats"):
-                    result = await self.service.action(uid, key, command)
-                    await reply((result.get("logs", str(result)) or "No output")[-3500:])
+                elif command == "stats":
+                    await reply(str(await self.service.action(uid, key, command))[-LOG_TEXT:])
                 else:
                     if command != "show":
                         app = await self.service.action(uid, key, "start" if command == "startapp" else command)
@@ -178,7 +227,8 @@ class Cabinet:
                              "Add /tree/branch/folder to the URL for a branch or subfolder.\n"
                              "/docker name image-alias [port]\nImages: "
                              + (", ".join(sorted(self.service.engine.images)) or "none") +
-                             "\nUse the API for environment variables. /token rotates the key, /revoke disables it."
+                             "\nEnvironment variables: open an app and press Env."
+                             "\nWeb dashboard: /web. API key for scripts: /token, /revoke disables it."
                              "\n/menu • /plans • /paysupport", reply_markup=keyboard([("Back", "menu")]))
         except Problem as exc:
             await msg.reply_text(str(exc))
@@ -209,10 +259,63 @@ class Cabinet:
         extra = [("Versions", "versions " + key), ("DB off" if app["postgres"] else "DB on", "pg " + key)]
         if git:
             extra.insert(0, ("Sync from Git", "sync " + key))
+        if app["env_keys"]:
+            text += "\nEnv: " + ", ".join(app["env_keys"])
         await reply(text, reply_markup=keyboard(
-            [("Start", "startapp " + key), ("Stop", "stop " + key), ("Restart", "restart " + key)],
-            [("Logs", "logs " + key), ("Stats", "stats " + key)], extra,
+            [("▶ Start", "startapp " + key), ("■ Stop", "stop " + key), ("↻ Restart", "restart " + key)],
+            [("📜 Logs", "logs " + key), ("🧪 Env", "env " + key), ("📊 Stats", "stats " + key)], extra,
             [("My apps", "menu"), ("Delete", "remove " + key)]))
+
+    async def _env_menu(self, uid, key, reply, note: str = ""):
+        app = self.service.view(self.accounts.app(uid, key))
+        env = await self.service.environment(uid, key)
+        lines = [f"{name} = {shown(name, value, app['postgres'])}" for name, value in env.items()]
+        text = (note + "\n\n" if note else "") + f"🧪 Env • {app['name']}\n" + (
+            "\n".join(lines) if lines else "No variables set or detected in the source.")
+        text += "\nChanges restart a running app."
+        buttons = [("🔧 " + name, f"envset {key} {i}") for i, name in enumerate(env)]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        await reply(text[-4000:], reply_markup=keyboard(*rows, [("➕ Add", "envadd " + key), ("⬅ Back", "show " + key)]))
+
+    async def _env_input(self, uid, text, reply):
+        key, name = self.pending.pop(uid)
+        if name:
+            updates = {name: None if text.strip() == "-" else text.strip()}
+        else:
+            updates = {}
+            for line in text.strip().splitlines():
+                var, sep, value = line.partition("=")
+                var = var.strip()
+                if not sep or not ENV_NAME.fullmatch(var):
+                    self.pending[uid] = (key, None)
+                    raise Problem(f"Expected NAME=value, got: {line[:40]}. Try again or /cancel.")
+                updates[var] = None if value.strip() == "-" else value.strip()
+        if not updates:
+            raise Problem("Nothing to change.")
+        await reply("Saving…")
+        _, restarted = await self.service.update_env(uid, key, updates)
+        await self._env_menu(uid, key, reply, "✅ Saved" + (", app restarted." if restarted else "."))
+
+    async def _logs(self, uid, key, command, reply, cb, context):
+        app = self.service.view(self.accounts.app(uid, key))
+        if command == "logsd":
+            data = (await self.service.logs(uid, key, 5000)).encode()
+            await context.bot.send_document(chat_id=uid, document=data or b"No output",
+                                            filename=f"{app['name']}.log", protect_content=True)
+            return
+        tail = await self.service.logs(uid, key)
+        stamp = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+        text = f"📜 {app['name']} • {app['state']} • {stamp}\n\n" + ((tail or "No output")[-LOG_TEXT:])
+        markup = keyboard([("🔄 Refresh", "logsr " + key), ("⬇️ Download", "logsd " + key)],
+                          [("⬅ Back", "show " + key)])
+        if command == "logsr" and cb:
+            try:
+                await cb.edit_message_text(text, reply_markup=markup)
+            except BadRequest as exc:
+                if "not modified" not in str(exc).lower():
+                    raise
+        else:
+            await reply(text, reply_markup=markup)
 
     async def _create(self, uid, reply, spec, ports):
         if ports:
