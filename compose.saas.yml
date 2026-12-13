@@ -1,9 +1,7 @@
 name: pymanager-saas
 services:
   control:
-    build:
-      context: .
-      dockerfile: Dockerfile.saas
+    image: ${SAAS_IMAGE:-ghcr.io/mrmigles/py-manager-saas:latest}
     network_mode: host
     restart: unless-stopped
     read_only: true
@@ -30,6 +28,10 @@ services:
       APP_RUNTIME: ${APP_RUNTIME:-runc}
       ALLOW_EGRESS: ${ALLOW_EGRESS:-0}
       IMAGES_JSON: ${IMAGES_JSON:-}
+      # The router below is a plain-HTTP loopback proxy behind the host's own
+      # Caddy, which terminates TLS. Its admin API is not the host Caddy's 2019.
+      CADDY_ADMIN_URL: http://127.0.0.1:2020
+      CADDY_LISTEN: 127.0.0.1:8081
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
       interval: 20s
@@ -38,9 +40,7 @@ services:
 
   migrate:
     profiles: [migration]
-    build:
-      context: .
-      dockerfile: Dockerfile.saas
+    image: ${SAAS_IMAGE:-ghcr.io/mrmigles/py-manager-saas:latest}
     entrypoint: ["python", "-m", "saas.migrate"]
     network_mode: none
     read_only: true
@@ -58,16 +58,17 @@ services:
         bind:
           create_host_path: false
 
-  caddy:
+  # Routes <app-id>.APP_DOMAIN to app bridges. PyManager replaces its whole
+  # config through the admin API on 127.0.0.1:2020. Not reachable from outside.
+  router:
     image: caddy:2-alpine
     network_mode: host
     restart: unless-stopped
-    profiles: [https]
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/data, /config]
+    environment:
+      CADDY_ADMIN: 127.0.0.1:2020
     command: ["caddy", "run"]
-    volumes:
-      - certificates:/data
-      - config:/config
-
-volumes:
-  certificates:
-  config:

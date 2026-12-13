@@ -4,6 +4,7 @@ import logging
 import secrets
 from dataclasses import asdict
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from .accounts import Problem, digest
 from .service import Service
@@ -52,6 +53,11 @@ class API:
             if service.last_ok is None or service.clock() - service.last_ok > 30:
                 raise Problem("Reconciliation unavailable", 503)
             return 200, {"status": "ok"}
+        if path == "/caddy/ask" and method == "GET":
+            domain = parse_qs(scope.get("query_string", b"").decode("latin1")).get("domain", [""])[0]
+            if not service.allows_certificate(domain):
+                raise Problem("Unknown domain", 404)
+            return 200, {"domain": domain}
         if path == "/metrics" and method == "GET":
             if not self.metrics_token or not secrets.compare_digest(
                     auth.encode(), ("Bearer " + self.metrics_token).encode()):

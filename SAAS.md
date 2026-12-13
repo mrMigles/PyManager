@@ -75,6 +75,33 @@ docker compose -f compose.saas.yml --profile https up -d --build
 
 Caddy obtains individual certificates. Allow for DNS, certificate issuance and reconciliation delays. A running app that specifies a port gets `https://<app-id>.apps.example.org`. Listen on 0.0.0.0 and the injected PORT. The link is public. Implement authentication in the hosted application. Omitting a port leaves an app private. No Docker host ports are published. Each app receives a dedicated /29 and the host proxy targets its fixed bridge IP. The worker supports 65,535 lifetime app allocations per database. Replacing an app retains its allocation.
 
+## Portainer and an existing host Caddy
+
+`compose.saas.yml` runs the published image `ghcr.io/mrmigles/py-manager-saas` and a `router` Caddy container. When the host already runs its own Caddy on 80/443, that Caddy terminates TLS and the router only maps hostnames to app bridges over plain HTTP on `127.0.0.1:8081`. PyManager replaces the router's whole configuration through its admin API on `127.0.0.1:2020` (`CADDY_ADMIN_URL`, `CADDY_LISTEN`) and never touches the host Caddy on 2019. Keep 8080, 8081 and 2020 free on the host and unreachable from outside.
+
+Add to the host Caddyfile once and reload it. The `ask` endpoint only allows the API host and running apps that publish a port, so Caddy will not issue certificates for arbitrary names.
+
+```caddyfile
+{
+	on_demand_tls {
+		ask http://127.0.0.1:8080/caddy/ask
+	}
+}
+
+api.example.net {
+	reverse_proxy 127.0.0.1:8080
+}
+
+*.apps.example.org {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:8081
+}
+```
+
+Create the stack once in Portainer (Stacks, Add stack, Web editor) with the contents of `compose.saas.yml` and the environment variables from above, including `API_HOST` and `APP_DOMAIN`. Then set the repository variable `SAAS_STACK_NAME` to the stack name. The `deploy-saas` job updates the Compose file on each push to `main` and keeps the stack's variables. It is skipped while the variable is unset.
+
 ## Runtimes and isolation
 
 - Python uses `main.py` and optional `requirements.txt`. npm uses `package.json`, a start script and optional `package-lock.json`. Send a UTF-8 ZIP with files at the root and caption `app-name [port]`. Source is capped at 128 files and 512 KiB. No binary files, symlinks, custom build scripts on the host or repository checkout.

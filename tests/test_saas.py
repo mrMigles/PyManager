@@ -216,6 +216,27 @@ async def test_docker_requests_and_caddy(svc):
         assert key not in svc.routes()
 
 
+async def test_loopback_router_and_certificate_ask(svc):
+    svc.caddy_admin, svc.caddy_listen = "http://127.0.0.1:2020", "127.0.0.1:8081"
+    key = (await svc.create(1, dict(SPEC, port=8081)))["id"]
+    other = (await svc.create(2, SPEC))["id"]
+    with svc.db:
+        svc.db.execute("UPDATE apps SET state='running' WHERE id IN (?,?)", (key, other))
+    config = svc.routes()
+    assert "admin 127.0.0.1:2020" in config and "auto_https off" in config
+    assert f"http://{key}.apps.example.org:8081 {{\n bind 127.0.0.1\n" in config
+    assert "http://api.example.net:8081" in config and other not in config
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=API(svc, "scrape")),
+                                 base_url="http://test") as client:
+        for domain, status in [(f"{key}.apps.example.org", 200), ("api.example.net", 200),
+                               (f"{other}.apps.example.org", 404), ("evil.example.com", 404),
+                               (f"{key.upper()}.APPS.EXAMPLE.ORG", 200), ("", 404)]:
+            response = await client.get("/caddy/ask", params={"domain": domain})
+            assert response.status_code == status, domain
+    with pytest.raises(ValueError):
+        Service(svc.accounts, svc.engine, caddy_listen="0.0.0.0:8081")
+
+
 async def test_private_cabinet_and_invoice(svc):
     cabinet = Cabinet(svc, "@support", "https://example.org/terms")
     assert application("123456:TEST", cabinet).handlers

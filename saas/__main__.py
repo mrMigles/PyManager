@@ -33,7 +33,9 @@ async def main() -> None:
         raise ValueError("Expected IMAGES_JSON mapping aliases to image names")
     engine = Engine(root, images, env.get("ALLOW_EGRESS") == "1", env.get("APP_RUNTIME", "runc"))
     service = Service(accounts, engine, env.get("APP_DOMAIN", ""), env.get("API_HOST", ""),
-                      int(env.get("MAX_RUNNING", "32")))
+                      int(env.get("MAX_RUNNING", "32")),
+                      caddy_admin=env.get("CADDY_ADMIN_URL") or "http://127.0.0.1:2019",
+                      caddy_listen=env.get("CADDY_LISTEN", ""))
     await engine.check()
     bot = application(env["BOT_TOKEN"], Cabinet(service, env["PAYMENT_SUPPORT"], env.get("TERMS_URL", "")))
     server = uvicorn.Server(uvicorn.Config(

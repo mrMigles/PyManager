@@ -9,6 +9,7 @@ import sqlite3
 import time
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -22,8 +23,12 @@ class Service:
     """One control process per dedicated worker and SQLite database."""
 
     def __init__(self, accounts: Accounts, engine: Engine, domain: str = "",
-                 api_host: str = "", capacity: int = 32, clock=time.time):
+                 api_host: str = "", capacity: int = 32, clock=time.time,
+                 caddy_admin: str = "http://127.0.0.1:2019", caddy_listen: str = ""):
         self.accounts, self.engine, self.clock = accounts, engine, clock
+        self.caddy_admin, self.caddy_listen = caddy_admin.rstrip("/"), caddy_listen
+        if caddy_listen and not re.fullmatch(r"127\.0\.0\.1:\d{2,5}", caddy_listen):
+            raise ValueError("CADDY_LISTEN must be a loopback address such as 127.0.0.1:8081")
         self.db = accounts.db
         self.domain, self.api_host, self.capacity = domain, api_host, capacity
         for host in (domain, api_host):
@@ -194,14 +199,33 @@ class Service:
                 raise Problem("Unknown operation", 404)
             return self.view(self.accounts.app(uid, key))
 
-    def routes(self) -> str:
-        """Generate a complete Caddyfile for a dedicated host-network proxy."""
-        blocks = [f"{self.api_host} {{\n reverse_proxy 127.0.0.1:8080\n}}"]
+    def _sites(self) -> list[tuple[str, str]]:
+        sites = [(self.api_host, "127.0.0.1:8080")]
         for row in self.db.execute("SELECT * FROM apps WHERE state='running' ORDER BY slot"):
             port = json.loads(row["spec"]).get("port")
             if port:
-                blocks.append(f"{row['id']}.{self.domain} {{\n reverse_proxy {network(row['slot'])[2]}:{port}\n}}")
+                sites.append((f"{row['id']}.{self.domain}", f"{network(row['slot'])[2]}:{port}"))
+        return sites
+
+    def routes(self) -> str:
+        """Generate a complete Caddyfile for the dedicated proxy.
+
+        Without CADDY_LISTEN the proxy owns ports 80/443 and obtains certificates.
+        With CADDY_LISTEN it is a plain-HTTP loopback router behind the host's own
+        reverse proxy, which terminates TLS (see /caddy/ask)."""
+        if not self.caddy_listen:
+            return "\n".join(f"{host} {{\n reverse_proxy {target}\n}}" for host, target in self._sites())
+        bind, _, port = self.caddy_listen.rpartition(":")
+        blocks = [f"{{\n admin {urlsplit(self.caddy_admin).netloc}\n auto_https off\n}}"]
+        blocks += [f"http://{host}:{port} {{\n bind {bind}\n reverse_proxy {target}\n}}"
+                   for host, target in self._sites()]
         return "\n".join(blocks)
+
+    def allows_certificate(self, name: str) -> bool:
+        """Answer an on-demand TLS check: the API host or a running public app."""
+        name = name.lower().rstrip(".")
+        return bool(self.api_host) and (name == self.api_host or any(
+            host == name for host, _ in self._sites()[1:]))
 
     async def _sync(self):
         if not self.api_host:
@@ -210,7 +234,7 @@ class Service:
         if config == self.last_routes and self.clock() - self.last_sync < 60:
             return
         async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
-            result = await client.post("http://127.0.0.1:2019/load", content=config,
+            result = await client.post(self.caddy_admin + "/load", content=config,
                                        headers={"Content-Type": "text/caddyfile"})
             result.raise_for_status()
         self.last_routes, self.last_sync = config, self.clock()

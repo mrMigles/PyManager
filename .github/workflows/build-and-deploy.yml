@@ -12,6 +12,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: mrmigles/py-manager
+  SAAS_IMAGE_NAME: mrmigles/py-manager-saas
 
 jobs:
   test:
@@ -32,8 +33,8 @@ jobs:
       - name: Run unit tests
         run: pytest -v
 
-  # The SaaS worker is deployed separately, so its checks must not block the
-  # legacy bot deployment below.
+  # The SaaS worker is a separate stack, so its jobs must not block the
+  # legacy bot deployment and vice versa.
   saas-check:
     runs-on: ubuntu-latest
 
@@ -54,8 +55,8 @@ jobs:
           BOT_TOKEN: test-only
           PAYMENT_SUPPORT: test-only
         run: |
-          docker compose -f compose.saas.yml --profile https config --quiet
-          docker compose -f compose.saas.yml build control
+          docker compose -f compose.saas.yml --profile migration config --quiet
+          docker build -f Dockerfile.saas -t saas-check .
           docker pull python:3.13-slim
           docker pull node:22-bookworm-slim
           python -m deploy.smoke
@@ -114,4 +115,58 @@ jobs:
           prune: false
           # docker-compose.yml is a plain Compose stack (container_name,
           # depends_on conditions), not a Swarm stack.
+          standalone: true
+
+  build-and-push-saas:
+    runs-on: ubuntu-latest
+    needs: saas-check
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build SaaS image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.saas
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.SAAS_IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.SAAS_IMAGE_NAME }}:${{ github.sha }}
+
+  # Skipped until the repository variable SAAS_STACK_NAME is set. Create that
+  # stack once in Portainer with its environment variables (see SAAS.md); this
+  # job then only updates the Compose file and keeps the stack's variables.
+  deploy-saas:
+    runs-on: ubuntu-latest
+    needs: build-and-push-saas
+    if: github.event_name != 'pull_request' && vars.SAAS_STACK_NAME != ''
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deploy SaaS stack to Portainer
+        uses: cssnr/portainer-stack-deploy-action@v1
+        with:
+          url: ${{ secrets.PORTAINER_URL }}
+          token: ${{ secrets.PORTAINER_TOKEN }}
+          name: ${{ vars.SAAS_STACK_NAME }}
+          file: compose.saas.yml
+          type: file
+          endpoint: ${{ secrets.PORTAINER_ENDPOINT_ID }}
+          pull: true
+          prune: false
           standalone: true
