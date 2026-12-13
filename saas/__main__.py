@@ -28,6 +28,7 @@ async def main() -> None:
     prices = int(env.get("PRO_STARS", "250")), int(env.get("SCALE_STARS", "650"))
     pilot = {int(uid) for uid in env.get("PILOT_IDS", "").split(",") if uid.strip()}
     accounts = Accounts(root, full, prices, pilot)
+    api_port = int(env.get("API_PORT", "8080"))
     images = json.loads(env.get("IMAGES_JSON") or "{}")
     if not isinstance(images, dict) or not all(isinstance(v, str) for v in images.values()):
         raise ValueError("Expected IMAGES_JSON mapping aliases to image names")
@@ -42,13 +43,14 @@ async def main() -> None:
     service = Service(accounts, engine, env.get("APP_DOMAIN", ""), env.get("API_HOST", ""),
                       int(env.get("MAX_RUNNING", "32")),
                       caddy_admin=env.get("CADDY_ADMIN_URL") or "http://127.0.0.1:2019",
-                      caddy_listen=env.get("CADDY_LISTEN", ""), postgres=postgres)
+                      caddy_listen=env.get("CADDY_LISTEN", ""), postgres=postgres,
+                      api_port=api_port)
     await engine.check()
     bot = application(env["BOT_TOKEN"], Cabinet(service, env["PAYMENT_SUPPORT"], env.get("TERMS_URL", "")))
     server = uvicorn.Server(uvicorn.Config(
         API(service, env.get("METRICS_TOKEN", ""),
             {int(uid) for uid in env.get("OPERATOR_IDS", "").split(",") if uid.strip()},
-            env.get("BOT_USERNAME", ""), bool(env.get("TERMS_URL"))), host="127.0.0.1", port=8080,
+            env.get("BOT_USERNAME", ""), bool(env.get("TERMS_URL"))), host="127.0.0.1", port=api_port,
         access_log=False, lifespan="off", ws="none", limit_concurrency=64))
     async with bot:
         await bot.start()

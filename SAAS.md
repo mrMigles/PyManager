@@ -27,18 +27,19 @@ Set these as environment variables of the Portainer stack. Only `BOT_TOKEN`, `OW
 | `OPERATOR_IDS` | `OWNER_ID` | IDs that see the Worker dashboard |
 | `PILOT_IDS` | `OWNER_ID` | IDs allowed to sign up. Empty admits **every** Telegram user |
 | `PG_ADMIN_USER`, `PG_ADMIN_PASSWORD` | `postgres`, — | PostgreSQL superuser. Never passed to apps |
-| `PG_HOST_PORT` | `5432` | Loopback port the controller uses to reach PostgreSQL |
+| `PG_HOST_PORT` | `5433` | Loopback port the controller uses to reach PostgreSQL |
+| `API_PORT` | `8070` | Loopback port of the console and API (the code defaults to 8080) |
 | `ALLOW_EGRESS` | `1` | Outbound HTTP/HTTPS to public addresses for apps |
 | `MAX_RUNNING` | `32` | Running containers across all users |
 | `API_HOST`, `APP_DOMAIN` | — | Console hostname and wildcard app domain, see below |
 | `BOT_USERNAME`, `TERMS_URL`, `PAYMENT_SUPPORT`, `PRO_STARS`, `SCALE_STARS` | — | Sales through Telegram Stars, off without `TERMS_URL` |
 | `IMAGES_JSON`, `APP_RUNTIME`, `METRICS_TOKEN` | — | Approved images, container runtime, Prometheus token |
 
-Keep ports 8080 (console and API), 8081 (router), 2020 (router admin) and the PostgreSQL port private. Send `/start` to the bot, upload a `.py` file with caption `hello`, press Start, then check Logs. `/token` rotates the API secret and `/revoke` disables it.
+Keep ports 8070 (`API_PORT`, console and API), 8081 (router), 2020 (router admin) and the PostgreSQL port private. Send `/start` to the bot, upload a `.py` file with caption `hello`, press Start, then check Logs. `/token` rotates the API secret and `/revoke` disables it.
 
 ## Browser console
 
-Open http://127.0.0.1:8080/ locally or the HTTPS API hostname after configuring Caddy. The Python service serves the responsive console and API together. No frontend build, CDN or separate web container is needed.
+Open http://127.0.0.1:8070/ locally or the HTTPS API hostname after configuring Caddy. The Python service serves the responsive console and API together. No frontend build, CDN or separate web container is needed.
 
 - Send `/web` in the bot's private chat for a single-use link valid for two minutes. This requires API_HOST. The URL fragment is cleared before use. The resulting session lasts at most eight hours and a new sign-in invalidates the previous browser session. Alternatively paste a token from `/token` on the sign-in page. Credentials stay in memory and disappear on reload. Sign out ends the browser session. A pasted API key remains valid for automation until rotated or revoked. Both `/token` and `/revoke` invalidate outstanding links and sessions.
 - Overview shows app slots, time left, CPU and memory. Applications supports search, filtering, code entry, multiple text files, folder import and approved images. Use Settings on a stopped app to rename it, change its port or patch environment variables. Unlisted keys are preserved. Use `-KEY` to remove a value. Replace overwrites the complete project and environment.
@@ -68,7 +69,7 @@ The host's Caddy terminates TLS. The stack's `router` container maps `<app-id>.A
 Send `Authorization: Bearer <token>` with every tenant request. The server derives ownership from the token. The following commands use a token stored in the shell variable `TOKEN`.
 
 ```sh
-BASE=http://127.0.0.1:8080
+BASE=http://127.0.0.1:8070
 curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/v1/me"
 curl -fsS -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"name":"hello","kind":"python","files":{"main.py":"print(42)"}}' "$BASE/v1/apps"

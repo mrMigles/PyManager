@@ -21,14 +21,14 @@ docker exec py-manager-postgres pg_dumpall -U postgres | gzip > /root/pymanager-
 ```sh
 install -d -m 0700 /srv/pymanager /root/pm-migration
 ip route | grep -E '10\.(21[6-9]|22[0-3])\.' || echo "10.216.0.0/13 is free"
-ss -ltnp | grep -E ':(8080|8081|2020|5432) ' || echo "ports are free"
+ss -ltnp | grep -E ':(8070|8081|2020|5433) ' || echo "ports are free"
 docker pull python:3.13-slim
 docker pull node:22-bookworm-slim
 docker pull caddy:2-alpine
 docker pull ghcr.io/mrmigles/py-manager:latest
 ```
 
-If 5432 is taken on the host, set `PG_HOST_PORT` in the stack. If 8080, 8081 or 2020 are taken, free them first.
+If 5433 or 8070 is taken on the host, set `PG_HOST_PORT` or `API_PORT` in the stack. If 8081 or 2020 are taken, free them first.
 
 Install the firewall rules from [deploy/worker.nft](deploy/worker.nft). They stop apps from opening connections to the host, private networks (including the old Compose network) and each other, allow outbound HTTP/HTTPS, and allow each app to reach PostgreSQL on 5432 only inside its own network.
 
@@ -48,12 +48,12 @@ Point `api.example.net` and `*.apps.example.org` at the host, add the block belo
 ```caddyfile
 {
 	on_demand_tls {
-		ask http://127.0.0.1:8080/caddy/ask
+		ask http://127.0.0.1:8070/caddy/ask
 	}
 }
 
 api.example.net {
-	reverse_proxy 127.0.0.1:8080
+	reverse_proxy 127.0.0.1:8070
 }
 
 *.apps.example.org {
@@ -130,7 +130,7 @@ The controller starts, attaches PostgreSQL to the apps that use it and starts th
 ```sh
 docker ps --filter label=io.pymanager.saas
 docker logs --tail=100 $(docker ps -qf label=com.docker.compose.service=control)
-curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8070/healthz
 ```
 
 In Telegram send `/menu`. Open each app, check **Logs**, and start the ones that were not running if needed. A failed queued start shows as `failed`. Fix it and press Start.

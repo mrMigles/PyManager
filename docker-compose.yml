@@ -18,8 +18,9 @@ services:
       - /root/volumes/py-pg:/var/lib/postgresql/data
     # Loopback only: the controller provisions databases through it. Apps reach
     # PostgreSQL inside their own network as host "postgres" (see deploy/worker.nft).
+    # 5433 because another stack on this host already publishes 5432.
     ports:
-      - "127.0.0.1:${PG_HOST_PORT:-5432}:5432"
+      - "127.0.0.1:${PG_HOST_PORT:-5433}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${PG_ADMIN_USER:-postgres}"]
       interval: 10s
@@ -105,8 +106,10 @@ services:
       # Outbound HTTP/HTTPS to public addresses, e.g. for Telegram bots and pip.
       ALLOW_EGRESS: ${ALLOW_EGRESS:-1}
       IMAGES_JSON: ${IMAGES_JSON:-}
+      # Console and API on loopback. 8070 because another stack on this host uses 8080.
+      API_PORT: ${API_PORT:-8070}
       PG_ADMIN_HOST: 127.0.0.1
-      PG_ADMIN_PORT: ${PG_HOST_PORT:-5432}
+      PG_ADMIN_PORT: ${PG_HOST_PORT:-5433}
       PG_ADMIN_USER: ${PG_ADMIN_USER:-postgres}
       PG_ADMIN_PASSWORD: ${PG_ADMIN_PASSWORD}
       PG_ADMIN_DB: postgres
@@ -115,7 +118,7 @@ services:
       CADDY_ADMIN_URL: http://127.0.0.1:2020
       CADDY_LISTEN: 127.0.0.1:8081
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.environ['API_PORT'], timeout=3)"]
       interval: 20s
       retries: 3
     stop_grace_period: 45s

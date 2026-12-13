@@ -28,7 +28,8 @@ class Service:
     def __init__(self, accounts: Accounts, engine: Engine, domain: str = "",
                  api_host: str = "", capacity: int = 32, clock=time.time,
                  caddy_admin: str = "http://127.0.0.1:2019", caddy_listen: str = "",
-                 postgres=None, fetch=download_github):
+                 postgres=None, fetch=download_github, api_port: int = 8080):
+        self.api_port = api_port
         self.accounts, self.engine, self.clock = accounts, engine, clock
         self.postgres, self.fetch = postgres, fetch
         self.caddy_admin, self.caddy_listen = caddy_admin.rstrip("/"), caddy_listen
@@ -338,7 +339,7 @@ class Service:
             return self.view(self.accounts.app(uid, key))
 
     def _sites(self) -> list[tuple[str, str]]:
-        sites = [(self.api_host, "127.0.0.1:8080")]
+        sites = [(self.api_host, f"127.0.0.1:{self.api_port}")]
         for row in self.db.execute("SELECT * FROM apps WHERE state='running' ORDER BY slot"):
             port = json.loads(row["spec"]).get("port")
             if port:
