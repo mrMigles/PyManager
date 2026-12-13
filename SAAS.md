@@ -32,16 +32,17 @@ Set these as environment variables of the Portainer stack. Only `BOT_TOKEN`, `OW
 | `ALLOW_EGRESS` | `1` | Outbound HTTP/HTTPS to public addresses for apps |
 | `MAX_RUNNING` | `32` | Running containers across all users |
 | `API_HOST`, `APP_DOMAIN` | — | Console hostname and wildcard app domain, see below |
+| `DASHBOARD_URL` | `https://mrmigles.xyz:8443/` | HTTPS address the bot's **Web dashboard** button opens. Defaults to `https://API_HOST/` in code |
 | `BOT_USERNAME`, `TERMS_URL`, `PAYMENT_SUPPORT`, `PRO_STARS`, `SCALE_STARS` | — | Sales through Telegram Stars, off without `TERMS_URL` |
 | `IMAGES_JSON`, `APP_RUNTIME`, `METRICS_TOKEN` | — | Approved images, container runtime, Prometheus token |
 
-Keep ports 8070 (`API_PORT`, console and API), 8081 (router), 2020 (router admin) and the PostgreSQL port private. Send `/start` to the bot, upload a `.py` file with caption `hello`, press Start, then check Logs. `/token` rotates the API secret and `/revoke` disables it.
+Keep ports 8070 (`API_PORT`, console and API), 8081 (router), 2020 (router admin) and the PostgreSQL port private. Send `/start` to the bot, upload a `.py` file with caption `hello`, press Start, then check Logs. In an app, **Env** lists stored variables and the names its source reads (`os.getenv`, `os.environ`, `process.env`); tap one and send a value, `-` removes it, **Add** takes `NAME=value` lines. Saving restarts a running app. Values of names containing TOKEN, KEY, SECRET, PASS or AUTH are masked. **Logs** has Refresh and Download (last 5000 lines). `/token` rotates the API secret and `/revoke` disables it.
 
 ## Browser console
 
 Open http://127.0.0.1:8070/ locally or the HTTPS API hostname after configuring Caddy. The Python service serves the responsive console and API together. No frontend build, CDN or separate web container is needed.
 
-- Send `/web` in the bot's private chat for a single-use link valid for two minutes. This requires API_HOST. The URL fragment is cleared before use. The resulting session lasts at most eight hours and a new sign-in invalidates the previous browser session. Alternatively paste a token from `/token` on the sign-in page. Credentials stay in memory and disappear on reload. Sign out ends the browser session. A pasted API key remains valid for automation until rotated or revoked. Both `/token` and `/revoke` invalidate outstanding links and sessions.
+- Press **Web dashboard** in the bot (or send `/web`) for a button that signs you in once within two minutes. This requires `DASHBOARD_URL` or `API_HOST`. The URL fragment is cleared before use. The resulting session lasts at most eight hours and a new sign-in invalidates the previous browser session. Alternatively paste a token from `/token` on the sign-in page. Credentials stay in memory and disappear on reload. Sign out ends the browser session. A pasted API key remains valid for automation until rotated or revoked. Both `/token` and `/revoke` invalidate outstanding links and sessions.
 - Overview shows app slots, time left, CPU and memory. Applications supports search, filtering, code entry, multiple text files, folder import and approved images. Use Settings on a stopped app to rename it, change its port or patch environment variables. Unlisted keys are preserved. Use `-KEY` to remove a value. Replace overwrites the complete project and environment.
 - Monitoring charts aggregate usage over 15, 30, 60 or 120 minutes. Open an application for scoped charts, process count and logs. Sampling runs independently of the Prometheus endpoint. History is kept in memory for up to 360 samples or two hours. Refresh runs every ten seconds in an active tab. The controller does not persist logs across manual stops.
 - Set BOT_USERNAME to your public bot username for a checkout link on the Plans screen. Payment confirmation remains inside Telegram.

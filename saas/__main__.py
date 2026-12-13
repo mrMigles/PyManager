@@ -44,7 +44,7 @@ async def main() -> None:
                       int(env.get("MAX_RUNNING", "32")),
                       caddy_admin=env.get("CADDY_ADMIN_URL") or "http://127.0.0.1:2019",
                       caddy_listen=env.get("CADDY_LISTEN", ""), postgres=postgres,
-                      api_port=api_port)
+                      api_port=api_port, dashboard_url=env.get("DASHBOARD_URL", ""))
     await engine.check()
     bot = application(env["BOT_TOKEN"], Cabinet(service, env["PAYMENT_SUPPORT"], env.get("TERMS_URL", "")))
     server = uvicorn.Server(uvicorn.Config(

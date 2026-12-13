@@ -41,6 +41,8 @@ COMMANDS = {
            "else npm install --omit=dev --no-audit --no-fund; fi && exec npm start",
 }
 APP_UID = 10001
+MAX_LOG_LINES = 5000
+MAX_LOG_BYTES = 1 << 20
 PG_ALIAS = "postgres"
 SPEC_KEYS = {"name", "kind", "image", "port", "env", "files", "entry", "postgres", "git"}
 GIT_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100}?)(?:\.git)?/?")
@@ -286,15 +288,16 @@ class Engine:
                                  params={"filters": json.dumps({"label": [LABEL]})})).json()
         return {r["Labels"][LABEL] for r in rows if r["State"] == "running"}
 
-    async def logs(self, key: str) -> str:
-        """Decode Docker multiplexed stdout/stderr frames."""
-        raw = (await self._call("GET", f"containers/pm-{key}/logs?stdout=1&stderr=1&tail=60")).content
+    async def logs(self, key: str, tail: int = 60) -> str:
+        """Decode Docker multiplexed stdout/stderr frames of the last *tail* lines."""
+        tail = max(1, min(int(tail), MAX_LOG_LINES))
+        raw = (await self._call("GET", f"containers/pm-{key}/logs?stdout=1&stderr=1&tail={tail}")).content
         out = bytearray()
         while len(raw) >= 8:
             length = int.from_bytes(raw[4:8], "big")
             out.extend(raw[8:8 + length])
             raw = raw[8 + length:]
-        return out[-16000:].decode(errors="replace")
+        return out[-(16000 if tail <= 60 else MAX_LOG_BYTES):].decode(errors="replace")
 
     async def stats(self, key: str) -> dict:
         """Report live resource consumption without a persistent metrics agent."""

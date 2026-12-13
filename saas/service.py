@@ -18,6 +18,12 @@ from .engine import PG_ALIAS, Engine, check_staged, network, parse_git, validate
 from .sources import download_github, extract_github
 
 KEEP_REVISIONS = 5
+# Variable names an app reads, as the 1.x bot detected them in source.
+ENV_PATTERNS = [re.compile(p) for p in (
+    r"(?:getenv|environ\.get)\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]",
+    r"environ\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]",
+    r"process\.env\.([A-Za-z_][A-Za-z0-9_]*)",
+    r"process\.env\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]")]
 
 log = logging.getLogger(__name__)
 
@@ -28,8 +34,12 @@ class Service:
     def __init__(self, accounts: Accounts, engine: Engine, domain: str = "",
                  api_host: str = "", capacity: int = 32, clock=time.time,
                  caddy_admin: str = "http://127.0.0.1:2019", caddy_listen: str = "",
-                 postgres=None, fetch=download_github, api_port: int = 8080):
+                 postgres=None, fetch=download_github, api_port: int = 8080,
+                 dashboard_url: str = ""):
         self.api_port = api_port
+        if dashboard_url and not re.fullmatch(r"https://[a-z0-9.-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~/-]*)?", dashboard_url):
+            raise ValueError("DASHBOARD_URL must be an https:// URL without query or fragment")
+        self.dashboard_url = dashboard_url
         self.accounts, self.engine, self.clock = accounts, engine, clock
         self.postgres, self.fetch = postgres, fetch
         self.caddy_admin, self.caddy_listen = caddy_admin.rstrip("/"), caddy_listen
@@ -305,12 +315,55 @@ class Service:
             raise
         self._state(key, "running")
 
+    async def logs(self, uid: int, key: str, tail: int = 60) -> str:
+        """Return the tenant's own container output, newest lines last."""
+        app = self.accounts.app(uid, key)
+        if app["state"] not in ("running", "exited"):
+            raise Problem("No live data for this app", 409)
+        return await self.engine.logs(key, tail)
+
+    async def environment(self, uid: int, key: str) -> dict[str, str | None]:
+        """Stored variables plus names the current source reads (None when unset)."""
+        spec = json.loads(self.accounts.app(uid, key)["spec"])
+        values = dict(spec.get("env", {}))
+        revision = spec.get("_revision")
+        if revision:
+            found = await asyncio.to_thread(self._scan_env, self.engine.root / key / revision)
+            values.update({name: None for name in found if name not in values})
+        return dict(sorted(values.items()))
+
+    @staticmethod
+    def _scan_env(directory: Path) -> set[str]:
+        names: set[str] = set()
+        if directory.is_symlink() or not directory.is_dir():
+            return names
+        for count, path in enumerate(directory.rglob("*")):
+            if count > 5000:
+                break
+            if (path.suffix in (".py", ".js", ".mjs", ".cjs", ".ts") and not path.is_symlink()
+                    and path.is_file() and path.stat().st_size <= 2 << 20):
+                text = path.read_text(encoding="utf-8", errors="replace")
+                for pattern in ENV_PATTERNS:
+                    names.update(pattern.findall(text))
+        return {n for n in names if not n.startswith("PYMANAGER_")}
+
+    async def update_env(self, uid: int, key: str, updates: dict) -> tuple[dict, bool]:
+        """Change variables, restarting the app when it was running. Returns (view, restarted)."""
+        row = self.accounts.app(uid, key)
+        was_running = row["started"] is not None or row["state"] == "queued"
+        if was_running:
+            await self.action(uid, key, "stop")
+        app = await self.configure(uid, key, {"env": updates})
+        if was_running:
+            app = await self.action(uid, key, "start")
+        return app, was_running
+
     async def action(self, uid: int, key: str, verb: str) -> dict:
         """Serialize mutations and recheck ownership inside the lock."""
         if verb in ("logs", "stats"):
             app = self.accounts.app(uid, key)
-            if verb == "logs" and app["state"] in ("running", "exited"):
-                return {"logs": await self.engine.logs(key)}
+            if verb == "logs":
+                return {"logs": await self.logs(uid, key)}
             if verb == "stats" and app["state"] == "running":
                 return await self.engine.stats(key)
             raise Problem("No live data for this app", 409)
