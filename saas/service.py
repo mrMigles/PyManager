@@ -14,7 +14,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from .accounts import Accounts, Problem
-from .engine import Engine, network, validate, validate_settings
+from .engine import PG_ALIAS, Engine, check_staged, network, parse_git, validate, validate_settings
+from .sources import download_github, extract_github
+
+KEEP_REVISIONS = 5
 
 log = logging.getLogger(__name__)
 
@@ -24,8 +27,11 @@ class Service:
 
     def __init__(self, accounts: Accounts, engine: Engine, domain: str = "",
                  api_host: str = "", capacity: int = 32, clock=time.time,
-                 caddy_admin: str = "http://127.0.0.1:2019", caddy_listen: str = ""):
+                 caddy_admin: str = "http://127.0.0.1:2019", caddy_listen: str = "",
+                 postgres=None, fetch=download_github, api_port: int = 8080):
+        self.api_port = api_port
         self.accounts, self.engine, self.clock = accounts, engine, clock
+        self.postgres, self.fetch = postgres, fetch
         self.caddy_admin, self.caddy_listen = caddy_admin.rstrip("/"), caddy_listen
         if caddy_listen and not re.fullmatch(r"127\.0\.0\.1:\d{2,5}", caddy_listen):
             raise ValueError("CADDY_LISTEN must be a loopback address such as 127.0.0.1:8081")
@@ -51,7 +57,8 @@ class Service:
         return dict(id=row["id"], name=row["name"], kind=spec["kind"], image=spec.get("image"),
                     state=row["state"], started=row["started"], tier=row["tier"], url=url,
                     entry=spec.get("entry", "main.py" if spec["kind"] == "python" else None),
-                    port=spec.get("port"), env_keys=sorted(spec.get("env", {})))
+                    port=spec.get("port"), env_keys=sorted(spec.get("env", {})),
+                    postgres=bool(spec.get("postgres")), git=spec.get("git"), revision=spec.get("_revision"))
 
     def cabinet(self, uid: int) -> dict:
         """Build a tenant-only overview."""
@@ -69,11 +76,39 @@ class Service:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
 
+    def _stage(self, directory: Path, spec: dict, archive: bytes | None) -> None:
+        if archive is not None:
+            extract_github(archive, spec["git"]["path"], directory)
+            check_staged(directory, spec)
+        else:
+            self.stage_source(directory, spec.get("files"))
+
+    def _record(self, key: str, spec: dict, note: str) -> None:
+        """Remember a revision for rollback. Call inside the caller's transaction."""
+        self.db.execute("INSERT INTO revisions(app_id,revision,created,entry,note) VALUES(?,?,?,?,?)",
+                        (key, spec["_revision"], self.clock(), spec.get("entry"), note))
+
+    def _prune(self, key: str) -> list[Path]:
+        """Forget all but the newest revisions and the selected one; return folders to delete."""
+        current = json.loads(self.db.execute("SELECT spec FROM apps WHERE id=?", (key,)).fetchone()[0])
+        rows = self.db.execute("SELECT revision FROM revisions WHERE app_id=? ORDER BY created DESC, rowid DESC",
+                               (key,)).fetchall()
+        old = [r[0] for r in rows[KEEP_REVISIONS:] if r[0] != current.get("_revision")]
+        with self.db:
+            self.db.executemany("DELETE FROM revisions WHERE app_id=? AND revision=?", [(key, r) for r in old])
+        return [self.engine.root / key / r for r in old]
+
+    @staticmethod
+    def _remove_dirs(paths: list[Path]) -> None:
+        for path in paths:
+            shutil.rmtree(path, True)
+
     async def create(self, uid: int, spec: dict, replace: str | None = None) -> dict:
         """Stage a revision, then switch the pointer in a single transaction."""
         validate(spec, self.engine.images)
         if spec.get("port") and not self.domain:
             raise Problem("Public URLs are disabled")
+        archive = await self.fetch(spec["git"]) if "git" in spec else None
         async with self.lock:
             old = None
             if replace is not None:
@@ -87,7 +122,7 @@ class Service:
             data["_revision"] = secrets.token_hex(12)
             directory = self.engine.root / key / data["_revision"]
             try:
-                await asyncio.to_thread(self.stage_source, directory, spec.get("files"))
+                await asyncio.to_thread(self._stage, directory, data | {"files": spec.get("files")}, archive)
                 if old is not None and old["state"] == "exited":
                     await self.engine.remove(key)
                 with self.db:
@@ -99,20 +134,86 @@ class Service:
                     else:
                         self.db.execute("UPDATE apps SET name=?,spec=?,state='stopped' WHERE id=? AND uid=?",
                                         (spec["name"], json.dumps(data), key, uid))
+                    self._record(key, data, "git" if archive is not None else "upload")
             except Exception as exc:
                 await asyncio.to_thread(shutil.rmtree, directory if old is not None else directory.parent, True)
                 if isinstance(exc, sqlite3.IntegrityError):
                     raise Problem("Name already in use", 409) from exc
                 raise
             if old is not None:
-                obsolete = directory.parent / json.loads(old["spec"])["_revision"]
-                await asyncio.to_thread(shutil.rmtree, obsolete, True)
+                await asyncio.to_thread(self._remove_dirs, self._prune(key))
             return self.view(self.accounts.app(uid, key))
+
+    async def _switch(self, uid: int, key: str, spec: dict, directory: Path | None, note: str | None) -> dict:
+        """Select another revision under the lock and restart a running app on it."""
+        app = self.accounts.app(uid, key)
+        running = app["started"] is not None
+        if app["state"] == "stopping":
+            raise Problem("App is stopping, try again", 409)
+        try:
+            with self.db:
+                self.db.execute("UPDATE apps SET spec=? WHERE id=? AND uid=?", (json.dumps(spec), key, uid))
+                if note:
+                    self._record(key, spec, note)
+        except Exception:
+            if directory is not None:
+                await asyncio.to_thread(shutil.rmtree, directory, True)
+            raise
+        await asyncio.to_thread(self._remove_dirs, self._prune(key))
+        if running:
+            await self._stop(self.accounts.app(uid, key))
+            await self._start(self.accounts.app(uid, key))
+        return self.view(self.accounts.app(uid, key))
+
+    async def sync(self, uid: int, key: str) -> dict:
+        """Fetch the Git app's branch again as a new revision. Runs no tenant code."""
+        git = json.loads(self.accounts.app(uid, key)["spec"]).get("git")
+        if not git:
+            raise Problem("Not a Git application", 409)
+        archive = await self.fetch(git)
+        async with self.lock:
+            spec = json.loads(self.accounts.app(uid, key)["spec"])
+            if spec.get("git") != git:
+                raise Problem("Repository settings changed, try again", 409)
+            spec["_revision"] = secrets.token_hex(12)
+            directory = self.engine.root / key / spec["_revision"]
+            try:
+                await asyncio.to_thread(self._stage, directory, spec, archive)
+            except Exception:
+                await asyncio.to_thread(shutil.rmtree, directory, True)
+                raise
+            return await self._switch(uid, key, spec, directory, "git")
+
+    def revisions(self, uid: int, key: str) -> list[dict]:
+        """List stored revisions, newest first."""
+        current = json.loads(self.accounts.app(uid, key)["spec"]).get("_revision")
+        return [dict(revision=r["revision"], created=r["created"], entry=r["entry"], note=r["note"],
+                     current=r["revision"] == current)
+                for r in self.db.execute("SELECT * FROM revisions WHERE app_id=? ORDER BY created DESC, rowid DESC",
+                                         (key,))]
+
+    async def rollback(self, uid: int, key: str, revision) -> dict:
+        """Select a stored revision; data in /app is kept."""
+        if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{24}", revision):
+            raise Problem("Unknown revision", 404)
+        async with self.lock:
+            spec = json.loads(self.accounts.app(uid, key)["spec"])
+            row = self.db.execute("SELECT * FROM revisions WHERE app_id=? AND revision=?", (key, revision)).fetchone()
+            if not row or spec.get("kind") == "docker" or not (self.engine.root / key / revision).is_dir():
+                raise Problem("Unknown revision", 404)
+            spec["_revision"] = revision
+            if spec["kind"] == "python" and row["entry"]:
+                spec["entry"] = row["entry"]
+            with self.db:
+                self.db.execute("UPDATE revisions SET created=? WHERE app_id=? AND revision=?",
+                                (self.clock(), key, revision))
+            return await self._switch(uid, key, spec, None, None)
 
     async def configure(self, uid: int, key: str, changes: dict) -> dict:
         """Patch only selected settings without returning stored values."""
-        if not isinstance(changes, dict) or not changes or changes.keys() - {"env", "port", "name"}:
-            raise Problem("Expected environment, name or port")
+        if (not isinstance(changes, dict) or not changes
+                or changes.keys() - {"env", "port", "name", "postgres", "git"}):
+            raise Problem("Expected environment, name, port, postgres or git")
         async with self.lock:
             row = self.accounts.app(uid, key)
             if row["started"] is not None or row["state"] == "stopping":
@@ -131,6 +232,16 @@ class Service:
                 if changes["port"] is not None and not self.domain:
                     raise Problem("Public URLs are disabled")
                 spec["port"] = changes["port"]
+            if "postgres" in changes:
+                if type(changes["postgres"]) is not bool:
+                    raise Problem("Expected postgres true or false")
+                if changes["postgres"] and self.postgres is None:
+                    raise Problem("PostgreSQL is not configured on this worker", 503)
+                spec["postgres"] = changes["postgres"]
+            if "git" in changes:
+                if "git" not in spec:
+                    raise Problem("Not a Git application", 409)
+                spec["git"] = parse_git(changes["git"])
             spec["name"] = changes.get("name", spec["name"])
             validate_settings(spec)
             try:
@@ -140,6 +251,24 @@ class Service:
             except sqlite3.IntegrityError as exc:
                 raise Problem("Name already in use", 409) from exc
             return self.view(self.accounts.app(uid, key))
+
+    async def _database(self, key: str) -> dict:
+        """Return PG_* variables for the app, provisioning its database on first use."""
+        if self.postgres is None:
+            raise Problem("PostgreSQL is not configured on this worker", 503)
+        row = self.db.execute("SELECT * FROM databases WHERE app_id=?", (key,)).fetchone()
+        if row is None:
+            try:
+                creds = await asyncio.to_thread(self.postgres.provision, key)
+            except Exception as exc:
+                log.exception("Provisioning failed for %s", key)
+                raise Problem("Database provisioning failed", 503) from exc
+            with self.db:
+                self.db.execute("INSERT INTO databases(app_id,db_name,username,password,owned) VALUES(?,?,?,?,1)",
+                                (key, creds["db_name"], creds["username"], creds["password"]))
+            row = self.db.execute("SELECT * FROM databases WHERE app_id=?", (key,)).fetchone()
+        return dict(PG_HOST=PG_ALIAS, PG_PORT="5432", PG_DATABASE=row["db_name"],
+                    PG_USERNAME=row["username"], PG_PASSWORD=row["password"])
 
     def _state(self, key, state):
         with self.db:
@@ -161,12 +290,16 @@ class Service:
             raise Problem("Outside current plan slots", 409)
         if self.db.execute("SELECT count(*) FROM apps WHERE started IS NOT NULL").fetchone()[0] >= self.capacity:
             raise Problem("Worker at capacity", 503)
+        extra = await self._database(key) if json.loads(app["spec"]).get("postgres") else None
         await self.engine.remove(key)
         with self.db:
             self.db.execute("UPDATE apps SET started=?,tier=?,state='starting' WHERE id=?",
                             (self.clock(), profile["tier"], key))
         try:
-            await self.engine.launch(app, self.accounts.plans[profile["tier"]])
+            if extra:
+                await self.engine.launch(app, self.accounts.plans[profile["tier"]], extra)
+            else:
+                await self.engine.launch(app, self.accounts.plans[profile["tier"]])
         except Exception:
             await self._stop(self.accounts.app(uid, key), "failed")
             raise
@@ -187,6 +320,12 @@ class Service:
                 await self._stop(app)
                 app = self.accounts.app(uid, key)
             if verb == "delete":
+                database = self.db.execute("SELECT * FROM databases WHERE app_id=? AND owned=1", (key,)).fetchone()
+                if database and self.postgres is not None:
+                    try:
+                        await asyncio.to_thread(self.postgres.drop, database["db_name"], database["username"])
+                    except Exception:
+                        log.exception("Could not drop the database of %s", key)
                 directory = self.engine.root / key
                 if directory.exists():
                     await asyncio.to_thread(shutil.rmtree, directory)
@@ -200,7 +339,7 @@ class Service:
             return self.view(self.accounts.app(uid, key))
 
     def _sites(self) -> list[tuple[str, str]]:
-        sites = [(self.api_host, "127.0.0.1:8080")]
+        sites = [(self.api_host, f"127.0.0.1:{self.api_port}")]
         for row in self.db.execute("SELECT * FROM apps WHERE state='running' ORDER BY slot"):
             port = json.loads(row["spec"]).get("port")
             if port:
@@ -265,11 +404,24 @@ class Service:
                 except Problem:
                     failed = True
                     log.exception("Cleanup failed for %s", key)
+            if self.postgres is not None:
+                try:
+                    await self._relink()
+                except Problem:
+                    failed = True
+                    log.exception("PostgreSQL relink failed")
         await self._sync()
         if not failed:
             self.last_ok = self.clock()
         else:
             self.failed_checks += 1
+
+    async def _relink(self) -> None:
+        """Reattach PostgreSQL after it was recreated, for running apps that use it."""
+        linked = await self.engine.linked()
+        for row in self.db.execute("SELECT * FROM apps WHERE state='running'").fetchall():
+            if row["id"] not in linked and json.loads(row["spec"]).get("postgres"):
+                await self.engine.link_postgres(row["id"], row["slot"])
 
     async def start_queued(self) -> None:
         """Consume explicit migration start requests once through the normal quota checks."""

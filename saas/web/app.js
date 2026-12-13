@@ -8,7 +8,7 @@ const duration = s => s < 60 ? Math.max(0,Math.floor(s))+"s" : Math.floor(s/3600
 const fmt = (n, decimals=0) => n == null ? "—" : Number(n.toFixed(decimals)).toLocaleString();
 const mib = n => n == null ? null : n/1048576;
 let token="", data, worker, page="Overview", selected="", range=30, query="", filter="", logs="", follow=true;
-let generation=0, busy=false, pending=false, editing="", settings=false, files={}, toastTimer;
+let generation=0, busy=false, pending=false, editing="", settings=false, files={}, toastTimer, versions=[];
 const paths = {
   Overview:"M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
   Applications:"M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5M12 12v10",
@@ -73,7 +73,12 @@ async function refresh(){
     const next=await api("dashboard");
     let nextWorker=null;
     if(page==="Worker" && next.operator) nextWorker=await api("worker");
-    let nextLogs=logs;
+    let nextLogs=logs, nextVersions=versions;
+    if(key){
+      const app=next.apps.find(a=>a.id===key);
+      if(app&&app.kind!=="docker"){try{nextVersions=await api("apps/"+key+"/revisions")}catch{nextVersions=[]}}
+      else nextVersions=[];
+    }
     if(key && follow){
       const app=next.apps.find(a=>a.id===key);
       if(app&&["running","exited"].includes(app.state)){
@@ -83,7 +88,7 @@ async function refresh(){
     }
     if(current!==generation) return;
     data=next; worker=nextWorker;
-    if(key===selected) logs=nextLogs;
+    if(key===selected){logs=nextLogs;versions=nextVersions}
     render();
   }catch(error){
     if(token){$("health").innerHTML=badge("degraded");$("sync").textContent="Stale data";toast(error.message)}
@@ -150,16 +155,20 @@ function table(apps){
 }
 function details(app){
   const a=data.account, [,cpu,ram,pids]=app.started?recent([app]):[];
-  const controls=`<div class="bar">${app.started?button("stop","Stop",app.id)+button("restart","Restart",app.id,"primary"):button("start","Start",app.id,"primary")+button("settings","Settings",app.id)+button("edit","Replace",app.id)}${button("delete","Delete",app.id,"danger")}</div>`;
+  const controls=`<div class="bar">${app.started?button("stop","Stop",app.id)+button("restart","Restart",app.id,"primary"):button("start","Start",app.id,"primary")+button("settings","Settings",app.id)+button("edit","Replace",app.id)}${app.git?button("sync","Sync from Git",app.id):""}${button("delete","Delete",app.id,"danger")}</div>`;
+  const git=app.git?`<small>Git · ${esc(app.git.url)}${app.git.branch?" @ "+esc(app.git.branch):""}${app.git.path?" /"+esc(app.git.path):""}</small>`:"";
+  const history=versions.length?`<section class="card"><div class="split"><h2>Versions</h2><small>Switching keeps files the app wrote in /app</small></div>
+    <div class="scroll"><table><tbody>${versions.map(v=>`<tr><td>${date(v.created)}</td><td>${esc(v.note||"")}</td><td><small>${esc(v.revision.slice(0,8))}</small></td>
+    <td>${v.current?badge("current"):button("rollback","Switch",app.id+":"+v.revision)}</td></tr>`).join("")}</tbody></table></div></section>`:"";
   return button("nav","← Applications","Applications","back")+heading(app.name,(app.entry||app.kind)+"  /  "+app.id,controls)+
     `<div class="card split details"><div>${badge(app.state)} ${app.url?`<a href="${esc(app.url)}" target="_blank" rel="noopener noreferrer">${esc(app.url)} ↗</a>`:"Private network"}</div>
-    <small>Environment keys · ${esc(app.env_keys.join(", ")||"None")}</small></div>
+    <small>Environment keys · ${esc(app.env_keys.join(", ")||"None")}</small>${git}<small>PostgreSQL · ${app.postgres?"on":"off"}</small></div>
     <div class="grid">${kpi("Uptime",app.started?duration(data.now-app.started):"—",app.started?date(app.started):"Inactive")}
     ${kpi("CPU cores",fmt(cpu,3),a.cpu+" core limit",cpu==null?null:cpu/a.cpu*100)}
     ${kpi("Memory · MiB",fmt(ram,1),a.memory_mib+" MiB limit",ram==null?null:ram/a.memory_mib*100)}
     ${kpi("Processes",fmt(pids),"96 PID limit",pids==null?null:pids/96*100)}</div>
     ${charts(historyFor([app]))}
-    <section class="card"><div class="split"><h2>Container logs</h2><div class="bar">${button("follow",follow?"Pause":"Resume")}${button("copy","Copy")}</div></div><pre id="log">${esc(logs)}</pre></section>`;
+    ${history}<section class="card"><div class="split"><h2>Container logs</h2><div class="bar">${button("follow",follow?"Pause":"Resume")}${button("copy","Copy")}</div></div><pre id="log">${esc(logs)}</pre></section>`;
 }
 function workerView(){
   if(!worker)return '<p>Loading worker…</p>';
@@ -230,8 +239,10 @@ function resetForm(){
   $("source").value=""; $("env").value="";
 }
 function runtime(){
-  const kind=$("kind").value;
-  $("catalog").hidden=kind!=="docker"; $("sources").hidden=kind==="docker";
+  const kind=$("kind").value, git=$("origin").value==="git";
+  $("catalog").hidden=kind!=="docker"; $("originBox").hidden=kind==="docker";
+  $("sources").hidden=kind==="docker"||git; $("gitBox").hidden=kind==="docker"||!git;
+  $("entryBox").hidden=kind!=="python"||!git;
   $("sourceLabel").textContent=kind==="npm"?"package.json":"main.py";
   $("source").value=kind==="npm"?'{"name":"demo","version":"1.0.0","scripts":{"start":"node index.js"}}':'print("Hello from PyManager")';
   files=Object.create(null); $("manifest").textContent="";
@@ -247,6 +258,9 @@ function editor(app,patch=false){
   $("image").innerHTML=data.images.map(x=>`<option>${esc(x)}</option>`).join("");
   if(app?.image)$("image").value=app.image;
   $("port").value=app?.port||""; $("port").disabled=!data.public;
+  $("pg").checked=!!app?.postgres; $("origin").value=app?.git?"git":"files";
+  $("gitUrl").value=app?.git?app.git.url+(app.git.branch?"/tree/"+app.git.branch+(app.git.path?"/"+app.git.path:""):""):"";
+  $("entry").value=app?.entry&&app.entry!=="main.py"?app.entry:"";
   $("save").textContent=editing?"Replace stopped application":"Create application";
   $("notice").textContent=(editing?"Full replacement. Supply all source files and environment values again. Existing keys: "+(app.env_keys.join(", ")||"none")+". ":"")+
     (data.public?"A port makes this app public. ":"Public URLs are disabled. ")+(data.egress?"":"Offline runtime. Dependencies cannot be downloaded.");
@@ -255,14 +269,15 @@ function editor(app,patch=false){
   $("kind").parentElement.hidden=settings;
   if(settings){
     $("editorTitle").textContent="Application settings";
-    $("catalog").hidden=$("sources").hidden=true;
+    $("catalog").hidden=$("sources").hidden=$("originBox").hidden=$("entryBox").hidden=true;
+    $("gitBox").hidden=!app.git;
     $("save").textContent="Save settings";
     $("notice").textContent="Stored keys: "+(app.env_keys.join(", ")||"none")+
       ". Leave keys unlisted to keep their values. Use KEY=value to update or -KEY to remove. A configured port is public.";
   }
   $("editor").showModal();
 }
-$("kind").onchange=runtime;
+$("kind").onchange=$("origin").onchange=runtime;
 $("editor").onclose=resetForm;
 async function readFiles(event){
   const list=Array.from(event.target.files), next=Object.create(null);
@@ -305,12 +320,18 @@ $("project").onsubmit=async event=>{
       spec.env[key]=line.slice(i+1);
     }
     if($("port").value)spec.port=Number($("port").value);
+    if($("pg").checked)spec.postgres=true;
     if(settings){
       delete spec.kind;
       spec.port=spec.port||null;
+      spec.postgres=$("pg").checked;
+      if(!$("gitBox").hidden)spec.git={url:$("gitUrl").value.trim()};
     }else if(spec.kind==="docker"){
       if(!$("image").value)throw Error("No approved image selected.");
       spec.image=$("image").value;
+    }else if($("origin").value==="git"){
+      spec.git={url:$("gitUrl").value.trim()};
+      if(spec.kind==="python"&&$("entry").value.trim())spec.entry=$("entry").value.trim();
     }else{
       if(!$("source").value.trim())throw Error("Provide the project entry file.");
       spec.files={...files,[$("sourceLabel").textContent]:$("source").value};
@@ -346,12 +367,24 @@ document.addEventListener("click",async event=>{
   if(action==="follow"){follow=!follow;render();if(follow)await refresh();return}
   if(action==="nav"||action==="open"){
     selected=action==="open"?id:"";page=selected?"Applications":id;
-    query=filter=logs="";follow=true;
+    query=filter=logs="";follow=true;versions=[];
     render();window.scrollTo(0,0);await refresh();return;
+  }
+  if(action==="rollback"||action==="sync"){
+    const [key,revision]=id.split(":"), app=data.apps.find(a=>a.id===key);
+    if(!confirm(action==="sync"?"Download "+app.name+" from GitHub as a new version"+(app.started?" and restart it":"")+"?":
+      "Switch "+app.name+" to this version"+(app.started?" and restart it":"")+"?"))return;
+    busy=true;target.disabled=true;
+    try{
+      await api("apps/"+key+"/"+action,"POST",action==="rollback"?{revision}:undefined);
+      toast(app.name+" · "+(action==="sync"?"synced":"version switched"));
+    }catch(error){toast(error.message)}
+    finally{busy=false;target.disabled=false;await refresh()}
+    return;
   }
   if(!["start","stop","restart","delete"].includes(action))return;
   const app=data.apps.find(a=>a.id===id);
-  if(action==="delete" && !confirm("Permanently delete "+app.name+", all source, variables and logs?"))return;
+  if(action==="delete" && !confirm("Permanently delete "+app.name+", all versions, variables, logs, files in /app"+(app.postgres?" and its PostgreSQL database":"")+"?"))return;
   if(["stop","restart"].includes(action)&&!confirm(action+" "+app.name+"? Temporary files and logs will be removed."))return;
   busy=true;target.disabled=true;
   try{

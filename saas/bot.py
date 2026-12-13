@@ -129,11 +129,37 @@ class Cabinet:
                     prices=[LabeledPrice(tier, self.accounts.plans[tier].stars)])
             elif command == "docker" and len(args) in (2, 3):
                 await self._create(uid, reply, dict(name=args[0], kind="docker", image=args[1]), args[2:])
+            elif command == "git" and 2 <= len(args) <= 4:
+                spec = dict(name=args[0], kind="python", git={"url": args[1]})
+                rest = args[2:]
+                if rest and rest[0].endswith(".py"):
+                    spec["entry"] = rest.pop(0)
+                elif rest and rest[0] == "npm":
+                    rest.pop(0)
+                    spec["kind"] = "npm"
+                await reply("Downloading the repository…")
+                await self._create(uid, reply, spec, rest)
+            elif command == "rollback" and len(args) == 2:
+                await self._detail(await self.service.rollback(uid, args[0], args[1]), render)
+            elif command in ("sync", "versions", "pg") and len(args) == 1:
+                key = args[0]
+                if command == "sync":
+                    await self._detail(await self.service.sync(uid, key), render)
+                elif command == "pg":
+                    current = self.service.view(self.accounts.app(uid, key))["postgres"]
+                    await self._detail(await self.service.configure(uid, key, {"postgres": not current}), render)
+                else:
+                    rows = [[(("● " if r["current"] else "") + datetime.fromtimestamp(r["created"], timezone.utc)
+                              .strftime("%m-%d %H:%M ") + (r["note"] or ""), f"rollback {key} {r['revision']}")]
+                            for r in self.service.revisions(uid, key)]
+                    await render("Versions, newest first. Choose one to switch to it. Files in /app are kept.",
+                                 reply_markup=keyboard(*rows, [("Back", "show " + key)]))
             elif command in ("show", "startapp", "stop", "restart", "logs", "stats", "remove", "delete") and len(args) == 1:
                 key = args[0]
                 app = self.service.view(self.accounts.app(uid, key))
                 if command == "remove":
-                    await render(f"Delete {app['name']} and its source permanently?",
+                    await render(f"Delete {app['name']} permanently with its source, versions, /app data"
+                                 + (" and its PostgreSQL database" if app["postgres"] else "") + "?",
                                  reply_markup=keyboard([("Delete", "delete " + key), ("Cancel", "show " + key)]))
                 elif command in ("logs", "stats"):
                     result = await self.service.action(uid, key, command)
@@ -148,6 +174,8 @@ class Cabinet:
             else:
                 await render("Send a .py file or UTF-8 .zip with main.py or package.json. "
                              "Caption: app-name [port]. Max 512 KiB.\n"
+                             "/git name https://github.com/owner/repo [entry.py | npm] [port]\n"
+                             "Add /tree/branch/folder to the URL for a branch or subfolder.\n"
                              "/docker name image-alias [port]\nImages: "
                              + (", ".join(sorted(self.service.engine.images)) or "none") +
                              "\nUse the API for environment variables. /token rotates the key, /revoke disables it."
@@ -173,9 +201,17 @@ class Cabinet:
         text = f"{app['name']} • {app['kind']} • {app['state']}\n{key}"
         if app["url"]:
             text += "\n" + app["url"]
+        git = app["git"]
+        if git:
+            text += (f"\nGit: {git['url']}" + (f" @ {git['branch']}" if git["branch"] else "")
+                     + (f" /{git['path']}" if git["path"] else ""))
+        text += "\nPostgreSQL: " + ("on" if app["postgres"] else "off")
+        extra = [("Versions", "versions " + key), ("DB off" if app["postgres"] else "DB on", "pg " + key)]
+        if git:
+            extra.insert(0, ("Sync from Git", "sync " + key))
         await reply(text, reply_markup=keyboard(
             [("Start", "startapp " + key), ("Stop", "stop " + key), ("Restart", "restart " + key)],
-            [("Logs", "logs " + key), ("Stats", "stats " + key)],
+            [("Logs", "logs " + key), ("Stats", "stats " + key)], extra,
             [("My apps", "menu"), ("Delete", "remove " + key)]))
 
     async def _create(self, uid, reply, spec, ports):

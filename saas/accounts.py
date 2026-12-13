@@ -48,7 +48,7 @@ class Accounts:
             "free": Plan(1, 0.25, 256, 3 * 3600, 0),
             "pro": Plan(10, 0.5, 512, None, prices[0]),
             "scale": Plan(20, 1, 1024, None, prices[1]),
-            "full": Plan(20, 1, 1024, None, 0),
+            "full": Plan(50, 1, 1024, None, 0),
         }
         path = root / "service.sqlite"
         db = self.db = sqlite3.connect(":memory:" if preview else path)
@@ -73,6 +73,13 @@ class Accounts:
             CREATE TABLE IF NOT EXISTS legacy_imports(
                 legacy_id TEXT PRIMARY KEY, app_id TEXT UNIQUE REFERENCES apps(id) ON DELETE CASCADE,
                 fingerprint TEXT NOT NULL, autostart INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS databases(
+                app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+                db_name TEXT NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL,
+                owned INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE IF NOT EXISTS revisions(
+                app_id TEXT REFERENCES apps(id) ON DELETE CASCADE, revision TEXT NOT NULL,
+                created REAL NOT NULL, entry TEXT, note TEXT, PRIMARY KEY(app_id, revision));
             CREATE TABLE IF NOT EXISTS invoices(
                 payload TEXT PRIMARY KEY, uid INTEGER REFERENCES users,
                 tier TEXT, amount INTEGER, created INTEGER,

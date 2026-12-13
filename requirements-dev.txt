@@ -1,7 +1,6 @@
-# Runtime deps (see requirements.txt) plus the test tooling itself.
-# Not used at runtime in the container image.
+# Runtime deps plus test tooling. Not installed in the image.
 -r requirements.txt
--r requirements-saas.txt
+psutil  # deploy/legacy_running.py, run inside the old container during cutover
 
 pytest>=8.0
 pytest-asyncio>=0.23

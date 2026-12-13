@@ -1,5 +1,6 @@
 """Offline, single-owner migration from a frozen read-only legacy DATA_DIR."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -12,27 +13,25 @@ import time
 from pathlib import Path
 
 from .accounts import Accounts, Problem, digest
-from .engine import MAX_SOURCE, validate
-from .service import Service
+from .engine import APP_UID, parse_git, validate
+from .sources import copy_tree, scan_tree
 
-SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules"}
+PG_KEYS = {"PG_HOST", "PG_PORT", "PG_DATABASE", "PG_USERNAME", "PG_PASSWORD"}
 
 
 def _check(path: Path) -> None:
-    if path.is_symlink() or path.is_junction():
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
         raise Problem("Links and junctions are not supported")
 
 
-def _read(path: Path, limit: int = MAX_SOURCE) -> str:
+def _read(path: Path, limit: int) -> str:
     _check(path)
-    if not path.is_file() or path.stat().st_nlink != 1:
-        raise Problem("Expected a regular, unlinked file in the snapshot")
+    if not path.is_file():
+        raise Problem("Expected a regular file in the snapshot")
     with path.open("rb") as handle:
         raw = handle.read(limit + 1)
     if len(raw) > limit:
         raise Problem("Snapshot file exceeds the size limit")
-    if b"\0" in raw:
-        raise Problem("Binary files require manual migration")
     return raw.decode("utf-8")
 
 
@@ -41,26 +40,6 @@ def _mapping(path: Path) -> dict:
     if not isinstance(obj, dict):
         raise Problem("Expected a JSON object")
     return obj
-
-
-def _walk(root: Path, files: dict, prefix: str = "", *, mounts: bool = False) -> None:
-    _check(root)
-    if not root.is_dir():
-        raise Problem("Missing app directory")
-    for path in root.iterdir():
-        name = prefix + path.name
-        _check(path)
-        if len(name) > 200:
-            raise Problem("Source path too long")
-        if path.is_dir():
-            if mounts:
-                raise Problem("Expected flat mounted files")
-            if path.name not in SKIP_DIRS:
-                _walk(path, files, name + "/")
-        elif mounts or path.suffix not in {".pyc", ".pyo"}:
-            files[name] = _read(path)
-            if len(files) > 128 or sum(len(s) for s in files.values()) > MAX_SOURCE:
-                raise Problem("Project exceeds SaaS limits")
 
 
 def _name(sid: str) -> str:
@@ -78,8 +57,41 @@ def _env(values: dict) -> dict:
     return values
 
 
+class Plan:
+    """Everything needed to write one app, computed without touching the destination."""
+
+    def __init__(self, spec: dict, notes: list[str], sources: list[tuple[Path, list[str]]],
+                 overlay: dict[str, str], data: tuple[Path, list[str]] | None, database: dict | None):
+        self.spec, self.notes, self.sources, self.overlay = spec, notes, sources, overlay
+        self.data, self.database = data, database
+
+    def fingerprint(self) -> str:
+        """Bind the import to the exact configuration and source bytes."""
+        h = hashlib.sha256(json.dumps(self.spec, sort_keys=True).encode())
+        for root, files in self.sources:
+            for rel in files:
+                h.update(rel.encode() + b"\0" + hashlib.sha256((root / rel).read_bytes()).digest())
+        for rel, text in sorted(self.overlay.items()):
+            h.update(rel.encode() + b"\0" + text.encode())
+        return h.hexdigest()
+
+    def files(self) -> int:
+        return len({rel for _, files in self.sources for rel in files} | self.overlay.keys())
+
+    def stage(self, revision: Path, workdir: Path) -> None:
+        """Write the revision (source) and the persistent working directory (data)."""
+        revision.mkdir(mode=0o755, parents=True)
+        for root, files in self.sources:
+            copy_tree(root, revision, files)
+        for rel, text in self.overlay.items():
+            (revision / rel).parent.mkdir(parents=True, exist_ok=True)
+            (revision / rel).write_text(text, encoding="utf-8")
+        if self.data:
+            copy_tree(self.data[0], workdir, self.data[1], APP_UID)
+
+
 def _convert(root: Path, sid: str, item: dict, shared: dict, extras: dict,
-             packages: list) -> tuple[dict, list[str]]:
+             packages: list, registry: dict) -> Plan:
     if (not sid or sid in (".", "..") or re.search(r"[/\\:\x00-\x1f]", sid)
             or not isinstance(item, dict) or type(item.get("autostart", False)) is not bool):
         raise Problem("Invalid legacy ID or metadata")
@@ -98,55 +110,94 @@ def _convert(root: Path, sid: str, item: dict, shared: dict, extras: dict,
         if ".." in parts or parts[-2:] != [directory, filename]:
             raise Problem("Unexpected recorded path")
     _check(root / directory)
-    source = root / directory / filename
-    files, notes = {}, []
+    notes, sources, overlay, data = [], [], {}, None
+    spec_git = None
     if script:
         entry = "main.py"
-        files[entry] = _read(source)
-        notes.append("shared scripts directory excluded")
+        overlay["main.py"] = _read(root / directory / filename, 8 << 20)
+        notes.append("standalone script: only its own file is copied")
     else:
         entry = item.get("entry")
         if not isinstance(entry, str):
             raise Problem("Choose the legacy entry point first")
         entry = entry.replace("\\", "/")
-        _walk(source, files)
+        app_dir = root / directory / filename
+        app_files = scan_tree(app_dir)
+        source_dir, source_files = app_dir, app_files
+        if kind == "git":
+            git = item.get("git") if isinstance(item.get("git"), dict) else {}
+            try:
+                spec_git = parse_git(dict(url=f"https://github.com/{git.get('owner')}/{git.get('repo')}",
+                                          branch=git.get("branch") or "", path=git.get("path") or ""))
+                notes.append("Git sync enabled: " + spec_git["url"])
+            except Problem:
+                notes.append("Git origin unknown: imported as a plain project")
+            _check(root / "gitrepos")
+            clone = root / "gitrepos" / sid
+            if spec_git and clone.is_dir() and not clone.is_symlink():
+                tree = clone / spec_git["path"] if spec_git["path"] else clone
+                if tree.is_dir():
+                    source_dir, source_files = tree, scan_tree(tree)
+                    notes.append("source from the Git checkout, other files kept as app data")
+        sources.append((source_dir, source_files))
+        if source_dir != app_dir:
+            data = (app_dir, app_files)
+            notes.append(f"{len(app_files)} files copied into persistent /app")
         _check(root / "mounts")
         mounted = root / "mounts" / sid
         _check(mounted)
         if mounted.exists():
-            _walk(mounted, files, mounts=True)
+            sources.append((mounted, scan_tree(mounted)))
             notes.append("mounts copied into revision")
-        if kind == "git":
-            notes.append("Git snapshot only")
     deps = root / "requirements.txt"
     _check(deps)
-    global_reqs = _read(deps) if deps.exists() else ""
+    global_reqs = _read(deps, 1 << 20) if deps.exists() else ""
     if not isinstance(packages, list) or not all(isinstance(p, str) for p in packages):
         raise Problem("Invalid legacy pip_packages")
+    local = next((r / "requirements.txt" for r, files in sources if "requirements.txt" in files), None)
+    local_reqs = _read(local, 1 << 20) if local else ""
     missing = [p for p in packages if p not in global_reqs.splitlines()]
-    requirements = [s for s in (global_reqs, *missing, files.get("requirements.txt")) if s]
+    requirements = [s for s in (global_reqs, *missing, local_reqs) if s]
     if requirements:
-        files["requirements.txt"] = "\n".join(requirements)
+        overlay["requirements.txt"] = "\n".join(requirements)
         notes.append("check pip dependencies and egress")
+    database = registry.get(sid)
+    pg_env = {}
+    if database is not None:
+        if (not isinstance(database, dict) or not all(
+                isinstance(database.get(k), str) and database[k] for k in ("db_name", "username", "password"))):
+            raise Problem("Invalid PostgreSQL registry entry")
+        # Same names the legacy bot injected; the controller supplies them at runtime.
+        pg_env = dict(PG_HOST="postgres", PG_PORT="5432", PG_DATABASE=database["db_name"],
+                      PG_USERNAME=database["username"], PG_PASSWORD=database["password"])
+        notes.append("existing PostgreSQL database attached")
     base = {**shared, **_env(extras)}
+    substitutions = {**base, **pg_env}
     overrides = {}
     for key, value in _env(item.get("env", {})).items():
         template = string.Template(value)
-        if set(template.get_identifiers()) - base.keys():
+        if set(template.get_identifiers()) - substitutions.keys():
             raise Problem("Missing environment reference; supply app-specific values")
-        overrides[key] = template.safe_substitute(base)
-    env = {**base, **overrides}
+        overrides[key] = template.safe_substitute(substitutions)
+    env = {k: v for k, v in {**base, **overrides}.items() if not (pg_env and k in PG_KEYS)}
     if "PORT" in env:
         raise Problem("PORT is reserved; review private versus public routing before importing")
-    spec = dict(name=_name(sid), kind="python", entry=entry, files=files, env=env)
-    validate(spec, {})
-    return spec, notes
+    spec = dict(name=_name(sid), kind="python", entry=entry, env=env)
+    if database is not None:
+        spec["postgres"] = True
+    if spec_git:
+        spec["git"] = spec_git
+    validate(spec, {}, staged=True)
+    if not script and not any(entry in files for _, files in sources):
+        raise Problem(f"Entry file {entry} not found")
+    return Plan(spec, notes, sources, overlay, data, database)
 
 
 def migrate(accounts: Accounts, root: Path, uid: int, *, apply: bool = False,
             only: set[str] | None = None, include_globals: bool = False,
             extras: dict | None = None, queue: set[str] | None = None,
-            autostart: bool = False, legacy_stopped: bool = False) -> list[dict]:
+            autostart: bool = False, legacy_stopped: bool = False,
+            registry: dict | None = None) -> list[dict]:
     """Preflight a whole batch, then commit source revisions and mappings atomically."""
     if not 0 < uid < 2**63 or not accounts.allowed(uid):
         raise Problem("Invalid or disallowed destination owner")
@@ -161,7 +212,9 @@ def migrate(accounts: Accounts, root: Path, uid: int, *, apply: bool = False,
     if not isinstance(scripts, dict) or not scripts:
         raise Problem("No scripts in legacy metadata")
     ids = only or set(scripts)
-    if ids - scripts.keys() or (queue or set()) - ids or (extras or {}).keys() - scripts.keys():
+    registry = registry or {}
+    if (ids - scripts.keys() or (queue or set()) - ids or (extras or {}).keys() - scripts.keys()
+            or registry.keys() - scripts.keys()):
         raise Problem("Unknown app selection or override")
     if meta.get("global_env") and not include_globals:
         raise Problem("Review global_env and confirm --include-global-env or remove it from the snapshot")
@@ -174,9 +227,10 @@ def migrate(accounts: Accounts, root: Path, uid: int, *, apply: bool = False,
     for sid in sorted(ids):
         try:
             item = scripts[sid]
-            spec, notes = _convert(root, sid, item, shared, (extras or {}).get(sid, {}),
-                                   meta.get("pip_packages", []))
-            fingerprint = digest(json.dumps(spec, sort_keys=True))
+            plan = _convert(root, sid, item, shared, (extras or {}).get(sid, {}),
+                            meta.get("pip_packages", []), registry)
+            spec = plan.spec
+            fingerprint = plan.fingerprint()
             prior = db.execute("""SELECT a.*,m.fingerprint FROM legacy_imports m
                 JOIN apps a ON a.id=m.app_id WHERE m.legacy_id=?""", (sid,)).fetchone()
             auto = item.get("autostart", False)
@@ -198,13 +252,15 @@ def migrate(accounts: Accounts, root: Path, uid: int, *, apply: bool = False,
                 if len(names) > slots:
                     raise Problem("Plan slot limit reached; select fewer apps or increase the owner plan")
                 key, status = secrets.token_hex(10), "queue" if start else "import"
-                pending.append((sid, key, spec, fingerprint, auto, start))
+                pending.append((sid, key, plan, fingerprint, auto, start))
             report.append(dict(legacy=sid, name=name, action=status, autostart=auto,
-                               entry=spec["entry"], files=len(spec["files"]), notes=notes))
+                               entry=spec["entry"], files=plan.files(), postgres=bool(plan.database),
+                               git=bool(spec.get("git")), data_files=len(plan.data[1]) if plan.data else 0,
+                               notes=plan.notes))
         except Problem as exc:
             failures.append(f"{json.dumps(sid)}: {exc}")
         except (OSError, UnicodeError, ValueError):
-            failures.append(f"{json.dumps(sid)}: missing, unreadable or non-UTF-8 source")
+            failures.append(f"{json.dumps(sid)}: missing, unreadable or non-UTF-8 metadata")
     if failures:
         raise Problem("\n".join(failures))
     if not apply or not pending:
@@ -214,21 +270,27 @@ def migrate(accounts: Accounts, root: Path, uid: int, *, apply: bool = False,
         # CLI owns the worker lock. No await or partially committed app is allowed here.
         with db:
             db.execute("INSERT OR IGNORE INTO users(uid) VALUES(?)", (uid,))
-            for sid, key, spec, fingerprint, auto, start in pending:
-                if spec is None:
+            now = time.time()
+            for sid, key, plan, fingerprint, auto, start in pending:
+                if plan is None:
                     db.execute("UPDATE apps SET state='queued' WHERE id=? AND state='imported'", (key,))
                     continue
                 folder = accounts.root / key
                 folder.mkdir()
                 created.append(folder)
-                revision = secrets.token_hex(12)
-                Service.stage_source(folder / revision, spec.pop("files"))
-                spec["_revision"] = revision
+                spec = dict(plan.spec, _revision=secrets.token_hex(12))
+                plan.stage(folder / spec["_revision"], folder / "app")
                 result = db.execute("INSERT INTO apps(id,uid,name,spec,state) VALUES(?,?,?,?,?)",
                                     (key, uid, spec["name"], json.dumps(spec), "queued" if start else "imported"))
                 if result.lastrowid >= 65536:
                     raise Problem("Network pool exhausted")
                 db.execute("INSERT INTO legacy_imports VALUES(?,?,?,?)", (sid, key, fingerprint, auto))
+                db.execute("INSERT INTO revisions(app_id,revision,created,entry,note) VALUES(?,?,?,?,?)",
+                           (key, spec["_revision"], now, spec.get("entry"), "import"))
+                if plan.database:
+                    d = plan.database
+                    db.execute("INSERT INTO databases(app_id,db_name,username,password,owned) VALUES(?,?,?,?,0)",
+                               (key, d["db_name"], d["username"], d["password"]))
     except BaseException:
         for folder in created:
             shutil.rmtree(folder, ignore_errors=True)
@@ -244,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", action="append", metavar="ID", help="Limit to these legacy IDs (repeatable)")
     parser.add_argument("--include-global-env", action="store_true")
     parser.add_argument("--app-env", type=Path, help="Optional JSON file keyed by legacy ID")
+    parser.add_argument("--pg-registry", type=Path,
+                        help="JSON {legacy ID: {db_name, username, password}} exported from pymanager.registry")
     parser.add_argument("--apply", action="store_true", help="Write the reviewed import")
     parser.add_argument("--queue", action="append", metavar="ID", help="Queue this ID for first launch (repeatable)")
     parser.add_argument("--running-file", type=Path, help="Capture from deploy/legacy_running.py")
@@ -259,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         full = {int(v) for v in os.getenv("FULL_ACCESS_IDS", "").split(",") if v.strip()}
         pilot = {int(v) for v in os.getenv("PILOT_IDS", "").split(",") if v.strip()}
         extras = _mapping(args.app_env) if args.app_env else {}
+        registry = _mapping(args.pg_registry) if args.pg_registry else {}
         queue = set(args.queue or [])
         if args.running_file:
             captured = _mapping(args.running_file)
@@ -278,11 +343,12 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise Problem("Stop the SaaS controller before applying") from exc
+                raise Problem("Stop the controller before applying") from exc
         accounts = Accounts(target, full, (250, 650), pilot, preview=not args.apply)
         report = migrate(accounts, args.source, args.owner, apply=args.apply, only=set(args.only or []),
                          include_globals=args.include_global_env, extras=extras, queue=queue,
-                         autostart=args.queue_autostart, legacy_stopped=args.legacy_stopped)
+                         autostart=args.queue_autostart, legacy_stopped=args.legacy_stopped,
+                         registry=registry)
         print(json.dumps({"mode": "applied" if args.apply else "preview", "owner": args.owner,
                           "apps": report}, indent=2))
         return 0

@@ -12,7 +12,6 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: mrmigles/py-manager
-  SAAS_IMAGE_NAME: mrmigles/py-manager-saas
 
 jobs:
   test:
@@ -33,33 +32,20 @@ jobs:
       - name: Run unit tests
         run: pytest -v
 
-  # The SaaS worker is a separate stack, so its jobs must not block the
-  # legacy bot deployment and vice versa.
-  saas-check:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
-
-      - name: Validate SaaS image and run disposable containers
+      - name: Validate Compose file
         env:
           BOT_TOKEN: test-only
-          PAYMENT_SUPPORT: test-only
+          OWNER_ID: "1"
+          PG_ADMIN_PASSWORD: test-only
+        run: docker compose -f docker-compose.yml config --quiet
+
+      # Real containers on the disposable runner. Root is needed to hand the
+      # app's /app directory to the unprivileged app user, as in production.
+      - name: Smoke test Python, npm and image apps
         run: |
-          docker compose -f compose.saas.yml --profile migration config --quiet
-          docker build -f Dockerfile.saas -t saas-check .
           docker pull python:3.13-slim
           docker pull node:22-bookworm-slim
-          python -m deploy.smoke
+          sudo env "PATH=$PATH" python -m deploy.smoke
 
   build-and-push:
     runs-on: ubuntu-latest
@@ -92,10 +78,13 @@ jobs:
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
 
+  # Runs only when the repository variable AUTO_DEPLOY is "true". Keep it unset
+  # until the one-time 2.0 cutover in MIGRATION.md is done, so a push never
+  # starts the new controller next to the old bot.
   deploy:
     runs-on: ubuntu-latest
     needs: build-and-push
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && vars.AUTO_DEPLOY == 'true'
 
     steps:
       - name: Checkout
@@ -113,60 +102,5 @@ jobs:
           endpoint: ${{ secrets.PORTAINER_ENDPOINT_ID }}
           pull: true
           prune: false
-          # docker-compose.yml is a plain Compose stack (container_name,
-          # depends_on conditions), not a Swarm stack.
-          standalone: true
-
-  build-and-push-saas:
-    runs-on: ubuntu-latest
-    needs: saas-check
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build SaaS image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.saas
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.SAAS_IMAGE_NAME }}:latest
-            ${{ env.REGISTRY }}/${{ env.SAAS_IMAGE_NAME }}:${{ github.sha }}
-
-  # Skipped until the repository variable SAAS_STACK_NAME is set. Create that
-  # stack once in Portainer with its environment variables (see SAAS.md); this
-  # job then only updates the Compose file and keeps the stack's variables.
-  deploy-saas:
-    runs-on: ubuntu-latest
-    needs: build-and-push-saas
-    if: github.event_name != 'pull_request' && vars.SAAS_STACK_NAME != ''
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Deploy SaaS stack to Portainer
-        uses: cssnr/portainer-stack-deploy-action@v1
-        with:
-          url: ${{ secrets.PORTAINER_URL }}
-          token: ${{ secrets.PORTAINER_TOKEN }}
-          name: ${{ vars.SAAS_STACK_NAME }}
-          file: compose.saas.yml
-          type: file
-          endpoint: ${{ secrets.PORTAINER_ENDPOINT_ID }}
-          pull: true
-          prune: false
+          # docker-compose.yml is a plain Compose stack, not a Swarm stack.
           standalone: true

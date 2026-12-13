@@ -8,7 +8,7 @@ import pytest
 from deploy.legacy_running import capture
 from saas.accounts import Accounts, Problem
 from saas.engine import Engine, validate
-from saas.migrate import main, migrate
+from saas.migrate import PG_KEYS, main, migrate
 from saas.service import Service
 
 
@@ -98,45 +98,66 @@ def test_preflight_limits_and_path_safety(accounts, snapshot):
     assert not accounts.apps(11)
 
 
-def test_link_and_binary_rejected(accounts, snapshot, monkeypatch):
-    p = snapshot / "apps/Bot_1/unsafe"
-    p.write_bytes(b"\0data")
-    with pytest.raises(Problem, match="Binary"):
-        run(accounts, snapshot)
-    p.unlink()
+def test_binary_allowed_links_rejected(accounts, snapshot):
+    (snapshot / "apps/Bot_1/state.db").write_bytes(b"\x00data")
+    run(accounts, snapshot, only={"Bot_1"})
+    spec = json.loads(accounts.apps(11)[0]["spec"])
+    assert (accounts.root / accounts.apps(11)[0]["id"] / spec["_revision"] / "state.db").read_bytes() == b"\x00data"
+    link = snapshot / "apps/Bot_1/link"
     try:
-        p.hardlink_to(snapshot / "scripts/other.py")
-    except PermissionError:
-        # Windows sandbox can deny hardlink creation. Simulate the filesystem flag.
-        p.touch()
-        stat = Path.stat
-
-        def linked(path, *args, **kwargs):
-            info = stat(path, *args, **kwargs)
-            if path == p:
-                return Mock(st_mode=info.st_mode, st_nlink=2)
-            return info
-
-        monkeypatch.setattr(Path, "stat", linked)
-    with pytest.raises(Problem, match="unlinked"):
-        run(accounts, snapshot)
-    assert not accounts.apps(11)
+        link.symlink_to(snapshot / "scripts/other.py")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(Problem, match="Links"):
+        migrate(accounts, snapshot, 12, apply=True, include_globals=True, only={"Bot_1"})
 
 
 def test_batch_rollback(accounts, snapshot, monkeypatch):
-    stage = Service.stage_source
+    from saas.migrate import Plan
+    stage = Plan.stage
 
-    def fail(directory, files):
-        stage(directory, files)
-        if "pkg/job.py" not in files:
+    def fail(self, revision, workdir):
+        stage(self, revision, workdir)
+        if self.spec["entry"] != "pkg/job.py":
             raise OSError("out of space")
 
-    monkeypatch.setattr(Service, "stage_source", fail)
+    monkeypatch.setattr(Plan, "stage", fail)
     with pytest.raises(OSError):
         run(accounts, snapshot)
     assert not accounts.apps(11) and accounts.user(11) is None
     assert not [p for p in accounts.root.iterdir() if p.is_dir()]
     assert not accounts.db.execute("SELECT * FROM legacy_imports").fetchall()
+
+
+def test_git_checkout_data_and_database(accounts, snapshot):
+    meta_path = snapshot / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["scripts"]["Bot_1"].update(git={"owner": "me", "repo": "bot", "branch": "main", "path": "pkg"},
+                                    entry="job.py", env={"DSN": "postgres://$PG_USERNAME:$PG_PASSWORD@$PG_HOST"})
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(Problem, match="environment reference"):
+        run(accounts, snapshot, only={"Bot_1"})
+    clone = snapshot / "gitrepos/Bot_1/pkg"
+    clone.mkdir(parents=True)
+    (clone / "job.py").write_text("print('from git')")
+    (snapshot / "apps/Bot_1/job.py").write_text("print('from git')")
+    (snapshot / "apps/Bot_1/state.db").write_bytes(b"\x00rows")
+    registry = {"Bot_1": {"db_name": "bot_1", "username": "bot_1", "password": "pw"}}
+    report = run(accounts, snapshot, only={"Bot_1"}, registry=registry)
+    assert report[0]["postgres"] and report[0]["git"] and report[0]["data_files"] > 0
+    app = accounts.apps(11)[0]
+    spec = json.loads(app["spec"])
+    assert spec["git"] == {"url": "https://github.com/me/bot", "branch": "main", "path": "pkg"}
+    assert spec["postgres"] and spec["env"]["DSN"] == "postgres://bot_1:pw@postgres"
+    assert not PG_KEYS & spec["env"].keys()
+    revision = accounts.root / app["id"] / spec["_revision"]
+    assert (revision / "job.py").read_text() == "print('from git')" and not (revision / "state.db").exists()
+    assert (accounts.root / app["id"] / "app/state.db").read_bytes() == b"\x00rows"
+    row = accounts.db.execute("SELECT * FROM databases").fetchone()
+    assert row["owned"] == 0 and row["db_name"] == "bot_1"
+    assert accounts.db.execute("SELECT note FROM revisions").fetchone()[0] == "import"
+    with pytest.raises(Problem, match="Unknown"):
+        run(accounts, snapshot, only={"Bot_1"}, registry={"nope": {}})
 
 
 async def test_cutover_once_under_normal_limits(accounts, snapshot):

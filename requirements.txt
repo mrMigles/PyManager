@@ -1,10 +1,5 @@
-# Runtime dependencies for the bot itself.
-#
-# These are installed system-wide in the image: every per-app venv is created
-# with --system-site-packages, so this is the one set of packages shared
-# across all apps (see README "Isolation model"). py7zr is only used by the
-# manager itself to extract uploaded .7z archives.
+# Controller runtime. User apps never run in this image.
 python-telegram-bot==21.6
-psutil
-py7zr
-psycopg[binary]
+httpx>=0.27,<0.29
+uvicorn>=0.34,<1
+psycopg[binary]>=3.2,<4
