@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import time
 from collections import deque
+from pathlib import Path
 
 import httpx
 
@@ -44,6 +45,7 @@ class Service:
         url = f"https://{row['id']}.{self.domain}" if spec.get("port") and self.domain else None
         return dict(id=row["id"], name=row["name"], kind=spec["kind"], image=spec.get("image"),
                     state=row["state"], started=row["started"], tier=row["tier"], url=url,
+                    entry=spec.get("entry", "main.py" if spec["kind"] == "python" else None),
                     port=spec.get("port"), env_keys=sorted(spec.get("env", {})))
 
     def cabinet(self, uid: int) -> dict:
@@ -52,7 +54,9 @@ class Service:
                     apps=[self.view(a) for a in self.accounts.apps(uid)],
                     images=sorted(self.engine.images), egress=self.engine.egress)
 
-    def _stage(self, directory, files):
+    @staticmethod
+    def stage_source(directory: Path, files: dict[str, str] | None) -> None:
+        """Write validated UTF-8 files into a fresh revision directory."""
         if files:
             directory.mkdir(mode=0o755, parents=True)
             for name, text in files.items():
@@ -78,7 +82,7 @@ class Service:
             data["_revision"] = secrets.token_hex(12)
             directory = self.engine.root / key / data["_revision"]
             try:
-                await asyncio.to_thread(self._stage, directory, spec.get("files"))
+                await asyncio.to_thread(self.stage_source, directory, spec.get("files"))
                 if old is not None and old["state"] == "exited":
                     await self.engine.remove(key)
                 with self.db:
@@ -243,11 +247,29 @@ class Service:
         else:
             self.failed_checks += 1
 
+    async def start_queued(self) -> None:
+        """Consume explicit migration start requests once through the normal quota checks."""
+        for app in self.db.execute("SELECT * FROM apps WHERE state='queued' ORDER BY slot").fetchall():
+            key, uid = app["id"], app["uid"]
+            async with self.lock:
+                row = self.db.execute("SELECT * FROM apps WHERE uid=? AND id=?", (uid, key)).fetchone()
+                if not row or row["state"] != "queued":
+                    continue
+                try:
+                    if not self.accounts.allowed(uid):
+                        raise Problem("Account unavailable")
+                    await self._start(row)
+                except Problem as exc:
+                    if self.accounts.app(uid, key)["state"] == "queued":
+                        self._state(key, "failed")
+                    log.warning("Queued launch failed for %s: %s", key, exc)
+
     async def watch(self) -> None:
         """Retry transient daemon and proxy failures without dropping the loop."""
         while True:
             try:
                 await self.reconcile()
+                await self.start_queued()
             except Exception:
                 self.failed_checks += 1
                 log.exception("Reconciliation failed")

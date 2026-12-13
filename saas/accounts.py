@@ -33,8 +33,10 @@ def digest(token: str) -> str:
 class Accounts:
     """All transactions are synchronous and never span an await."""
 
-    def __init__(self, root: Path, full: set[int], prices: tuple[int, int], pilot: set[int] | None = None):
-        root.mkdir(parents=True, exist_ok=True)
+    def __init__(self, root: Path, full: set[int], prices: tuple[int, int], pilot: set[int] | None = None,
+                 *, preview: bool = False):
+        if not preview:
+            root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self.full = full
         self.pilot = pilot
@@ -48,7 +50,14 @@ class Accounts:
             "scale": Plan(20, 1, 1024, None, prices[1]),
             "full": Plan(20, 1, 1024, None, 0),
         }
-        db = self.db = sqlite3.connect(root / "service.sqlite")
+        path = root / "service.sqlite"
+        db = self.db = sqlite3.connect(":memory:" if preview else path)
+        if preview and path.exists():
+            source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                source.backup(db)
+            finally:
+                source.close()
         db.row_factory = sqlite3.Row
         db.executescript("""
             PRAGMA journal_mode=WAL;
@@ -61,6 +70,9 @@ class Accounts:
                 slot INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, uid INTEGER REFERENCES users, name TEXT,
                 spec TEXT, started REAL, tier TEXT,
                 state TEXT DEFAULT 'stopped', UNIQUE(uid,name));
+            CREATE TABLE IF NOT EXISTS legacy_imports(
+                legacy_id TEXT PRIMARY KEY, app_id TEXT UNIQUE REFERENCES apps(id) ON DELETE CASCADE,
+                fingerprint TEXT NOT NULL, autostart INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS invoices(
                 payload TEXT PRIMARY KEY, uid INTEGER REFERENCES users,
                 tier TEXT, amount INTEGER, created INTEGER,

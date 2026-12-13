@@ -36,6 +36,28 @@ services:
       retries: 3
     stop_grace_period: 45s
 
+  migrate:
+    profiles: [migration]
+    build:
+      context: .
+      dockerfile: Dockerfile.saas
+    entrypoint: ["python", "-m", "saas.migrate"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      FULL_ACCESS_IDS: ${FULL_ACCESS_IDS:-}
+      PILOT_IDS: ${PILOT_IDS:-}
+    volumes:
+      - /srv/pymanager:/srv/pymanager
+      - type: bind
+        source: ${LEGACY_DATA_DIR:-/root/volumes/py-manager}
+        target: /legacy
+        read_only: true
+        bind:
+          create_host_path: false
+
   caddy:
     image: caddy:2-alpine
     network_mode: host

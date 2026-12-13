@@ -24,7 +24,7 @@ COMMANDS = {
     "python": "cp -R /source/. . && "
               "if test -f requirements.txt; then python -m pip install --no-cache-dir "
               "--target /tmp/libs -r requirements.txt || exit 1; fi && "
-              "exec env PYTHONPATH=/tmp/libs python -u main.py",
+              'exec env PYTHONPATH=/tmp/libs python -u "./$1"',
     "npm": "cp -R /source/. . && "
            "if test -f package-lock.json; then npm ci --omit=dev --no-audit --no-fund; "
            "else npm install --omit=dev --no-audit --no-fund; fi && exec npm start",
@@ -52,19 +52,25 @@ def validate_settings(spec: dict) -> None:
 
 def validate(spec: dict, images: dict) -> dict:
     """Accept only a small declarative app schema."""
-    if not isinstance(spec, dict) or spec.keys() - {"name", "kind", "image", "port", "env", "files"}:
+    if not isinstance(spec, dict) or spec.keys() - {"name", "kind", "image", "port", "env", "files", "entry"}:
         raise Problem("Unknown app options")
     validate_settings(spec)
     kind = spec["kind"]
     files = spec.get("files", {})
     if not isinstance(files, dict) or len(files) > 128:
         raise Problem("Invalid files")
+    if "entry" in spec and kind != "python":
+        raise Problem("Only Python accepts an entry file")
+    if kind == "python":
+        entry = spec.get("entry", "main.py")
+        if not isinstance(entry, str) or not entry.endswith(".py") or entry not in files:
+            raise Problem("Missing Python entry file")
     if kind == "docker":
         image = spec.get("image")
         if files or not isinstance(image, str) or image not in images:
             raise Problem("Select a configured image without source files")
-    elif "image" in spec or ("main.py" if kind == "python" else "package.json") not in files:
-        raise Problem("Provide main.py or package.json at the project root")
+    elif "image" in spec or (kind == "npm" and "package.json" not in files):
+        raise Problem("Check image selection or provide package.json at the project root")
     total = 0
     for path, content in files.items():
         if (len(path) > 200 or any(not re.fullmatch(r"[a-zA-Z0-9_.@-]+", part)
@@ -139,6 +145,8 @@ class Engine:
                                    Source=str(self.root / key / spec["_revision"]))]
             config.update(Image={"python": "python:3.13-slim", "npm": "node:22-bookworm-slim"}[kind],
                           WorkingDir="/tmp", Entrypoint=["/bin/sh", "-ec"], Cmd=[COMMANDS[kind]])
+            if kind == "python":
+                config["Cmd"].extend(["pymanager", spec.get("entry", "main.py")])
         else:
             if spec["image"] not in self.images:
                 raise Problem("Image no longer available")

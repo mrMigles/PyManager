@@ -151,7 +151,7 @@ function table(apps){
 function details(app){
   const a=data.account, [,cpu,ram,pids]=app.started?recent([app]):[];
   const controls=`<div class="bar">${app.started?button("stop","Stop",app.id)+button("restart","Restart",app.id,"primary"):button("start","Start",app.id,"primary")+button("settings","Settings",app.id)+button("edit","Replace",app.id)}${button("delete","Delete",app.id,"danger")}</div>`;
-  return button("nav","← Applications","Applications","back")+heading(app.name,app.kind+"  /  "+app.id,controls)+
+  return button("nav","← Applications","Applications","back")+heading(app.name,(app.entry||app.kind)+"  /  "+app.id,controls)+
     `<div class="card split details"><div>${badge(app.state)} ${app.url?`<a href="${esc(app.url)}" target="_blank" rel="noopener noreferrer">${esc(app.url)} ↗</a>`:"Private network"}</div>
     <small>Environment keys · ${esc(app.env_keys.join(", ")||"None")}</small></div>
     <div class="grid">${kpi("Uptime",app.started?duration(data.now-app.started):"—",app.started?date(app.started):"Inactive")}

@@ -121,4 +121,4 @@ Back up the SQLite database with SQLite's online backup facility and the revisio
 
 Run `pytest -v` with the development requirements. On a disposable Linux Docker worker with the two images pulled, run `python -m deploy.smoke` to test all three runtimes. This uses real containers, no Telegram account and a temporary database. Never run the smoke test on an active worker.
 
-The default Compose file, legacy image, owner-only handlers and Portainer deployment remain separate. No existing customer state is imported. Recreate selected apps through the new API, supply fresh environment values, verify their URLs and stop the old instances before switching traffic. Legacy databases, mounts, Git sync and version history stay in the owner-only deployment.
+The legacy deployment remains separate. Follow [MIGRATION.md](MIGRATION.md) to capture live app IDs, preview a read-only snapshot, import into the original owner's cabinet and queue a controlled restart. Migration is opt-in. The controller does not scan legacy files at startup.
