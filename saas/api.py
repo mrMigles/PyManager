@@ -112,6 +112,13 @@ class API:
                 return 200, await service.action(uid, key, "delete")
             case "POST", ["", "v1", "apps", key, ("start" | "stop" | "restart") as action]:
                 return 200, await service.action(uid, key, action)
+            case "POST", ["", "v1", "apps", key, "sync"]:
+                return 200, await service.sync(uid, key)
+            case "GET", ["", "v1", "apps", key, "revisions"]:
+                return 200, service.revisions(uid, key)
+            case "POST", ["", "v1", "apps", key, "rollback"]:
+                body = await self._body(receive)
+                return 200, await service.rollback(uid, key, body.get("revision") if isinstance(body, dict) else None)
             case "GET", ["", "v1", "apps", key, ("logs" | "stats") as action]:
                 return 200, await service.action(uid, key, action)
         raise Problem("Route not found", 404)

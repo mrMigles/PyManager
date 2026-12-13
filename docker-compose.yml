@@ -1,5 +1,6 @@
-version: "3.8"
-
+# PyManager 2.0: one Telegram bot, web console and API (control), user apps in
+# isolated Docker containers, a loopback HTTP router for public app URLs, and the
+# shared PostgreSQL server with nightly dumps. Deployed as one Portainer stack.
 services:
   postgres:
     image: pgvector/pgvector:pg17
@@ -15,6 +16,10 @@ services:
       TZ: Asia/Almaty
     volumes:
       - /root/volumes/py-pg:/var/lib/postgresql/data
+    # Loopback only: the controller provisions databases through it. Apps reach
+    # PostgreSQL inside their own network as host "postgres" (see deploy/worker.nft).
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${PG_ADMIN_USER:-postgres}"]
       interval: 10s
@@ -22,35 +27,109 @@ services:
       retries: 5
       start_period: 15s
 
-  script-bot:
-    image: ghcr.io/mrmigles/py-manager:latest
-    container_name: script-bot
+  # Daily pg_dumpall (all databases + roles) at 03:00 local time.
+  # Keeps the two newest dumps in the mounted folder.
+  pg-backup:
+    image: pgvector/pgvector:pg17
+    container_name: py-manager-pg-backup
     restart: unless-stopped
-    pids_limit: 512
-    security_opt:
-      - seccomp=unconfined
     depends_on:
       postgres:
         condition: service_healthy
-
     environment:
-      # required
-      BOT_TOKEN: ${BOT_TOKEN}
-      OWNER_ID: ${OWNER_ID}
-
-      DATA_DIR: /data
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${PG_ADMIN_USER:-postgres}
+      PGPASSWORD: ${PG_ADMIN_PASSWORD}
+      BACKUP_KEEP: 2
+      BACKUP_TIME: "03:00"
       TZ: Asia/Almaty
+    volumes:
+      - /root/volumes/py-pg-backups:/backups
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -uo pipefail
+        while true; do
+          now=$$(date +%s)
+          next=$$(date -d "today $$BACKUP_TIME" +%s)
+          [ "$$next" -le "$$now" ] && next=$$(date -d "tomorrow $$BACKUP_TIME" +%s)
+          echo "next backup at $$(date -d @$$next)"
+          sleep $$((next - now))
 
-      # Postgres admin credentials (used by the bot to provision app databases)
-      PG_ADMIN_HOST: postgres
-      PG_ADMIN_PORT: 5432
+          file="/backups/pg_$$(date +%Y%m%d_%H%M%S).sql.gz"
+          if pg_dumpall --clean --if-exists | gzip > "$$file.tmp"; then
+            mv "$$file.tmp" "$$file"
+            echo "backup ok: $$file ($$(du -h "$$file" | cut -f1))"
+            ls -1t /backups/pg_*.sql.gz | tail -n +$$((BACKUP_KEEP + 1)) | xargs -r rm -f --
+          else
+            rm -f "$$file.tmp"
+            echo "backup FAILED" >&2
+          fi
+        done
+
+  control:
+    image: ghcr.io/mrmigles/py-manager:latest
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    # CHOWN: hand each app's persistent /app directory to the unprivileged app user.
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Same absolute path on the host: app containers bind-mount folders below it.
+      - /srv/pymanager:/srv/pymanager
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN}
+      PAYMENT_SUPPORT: ${PAYMENT_SUPPORT:-the administrator}
+      # The owner gets the full plan and the worker dashboard. Only listed users may sign up.
+      FULL_ACCESS_IDS: ${FULL_ACCESS_IDS:-${OWNER_ID:?Set OWNER_ID}}
+      OPERATOR_IDS: ${OPERATOR_IDS:-${OWNER_ID}}
+      PILOT_IDS: ${PILOT_IDS:-${OWNER_ID}}
+      BOT_USERNAME: ${BOT_USERNAME:-}
+      TERMS_URL: ${TERMS_URL:-}
+      PRO_STARS: ${PRO_STARS:-250}
+      SCALE_STARS: ${SCALE_STARS:-650}
+      MAX_RUNNING: ${MAX_RUNNING:-32}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      API_HOST: ${API_HOST:-}
+      APP_DOMAIN: ${APP_DOMAIN:-}
+      APP_RUNTIME: ${APP_RUNTIME:-runc}
+      # Outbound HTTP/HTTPS to public addresses, e.g. for Telegram bots and pip.
+      ALLOW_EGRESS: ${ALLOW_EGRESS:-1}
+      IMAGES_JSON: ${IMAGES_JSON:-}
+      PG_ADMIN_HOST: 127.0.0.1
+      PG_ADMIN_PORT: ${PG_HOST_PORT:-5432}
       PG_ADMIN_USER: ${PG_ADMIN_USER:-postgres}
       PG_ADMIN_PASSWORD: ${PG_ADMIN_PASSWORD}
       PG_ADMIN_DB: postgres
+      PG_CONTAINER: py-manager-postgres
+      # Public URLs: the host's Caddy terminates TLS and forwards to the router.
+      CADDY_ADMIN_URL: http://127.0.0.1:2020
+      CADDY_LISTEN: 127.0.0.1:8081
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 20s
+      retries: 3
+    stop_grace_period: 45s
 
-      # Host/port injected into app subprocesses as PG_HOST / PG_PORT
-      PG_APP_HOST: postgres
-      PG_APP_PORT: 5432
-
-    volumes:
-      - /root/volumes/py-manager:/data
+  # Routes <app-id>.APP_DOMAIN to app networks over plain HTTP on 127.0.0.1:8081.
+  # The controller replaces its whole config through the admin API on 127.0.0.1:2020.
+  router:
+    image: caddy:2-alpine
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/data, /config]
+    environment:
+      CADDY_ADMIN: 127.0.0.1:2020
+    command: ["caddy", "run"]

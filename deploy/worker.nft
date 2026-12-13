@@ -1,5 +1,7 @@
-# Load on a dedicated Linux worker before starting PyManager.
+# Load on the Docker host before starting PyManager. Persist it across reboots.
 # Preserve existing rules and Docker's chains.
+# App networks are 10.216.0.0/13 split into /29s: .2 is the app, .6 is the shared
+# PostgreSQL container when the app uses a database.
 table inet pymanager {
     chain input {
         type filter hook input priority -10; policy accept;
@@ -9,6 +11,8 @@ table inet pymanager {
     chain forward {
         type filter hook forward priority -10; policy accept;
         ct state established,related accept
+        # App -> PostgreSQL attached to an app network (fixed .6 address), port 5432 only.
+        iifname "pm-*" oifname "pm-*" ip daddr 10.216.0.0/13 ip daddr & 0.0.0.7 == 0.0.0.6 tcp dport 5432 accept
         oifname "pm-*" drop
         iifname "pm-*" ip daddr {
             0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,

@@ -1,7 +1,0 @@
-FROM python:3.13-slim
-WORKDIR /app
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-COPY requirements-saas.txt .
-RUN python -m pip install --no-cache-dir -r requirements-saas.txt
-COPY saas/ ./saas/
-CMD ["python", "-m", "saas"]

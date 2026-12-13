@@ -31,11 +31,18 @@ async def main() -> None:
     images = json.loads(env.get("IMAGES_JSON") or "{}")
     if not isinstance(images, dict) or not all(isinstance(v, str) for v in images.values()):
         raise ValueError("Expected IMAGES_JSON mapping aliases to image names")
-    engine = Engine(root, images, env.get("ALLOW_EGRESS") == "1", env.get("APP_RUNTIME", "runc"))
+    postgres = None
+    if env.get("PG_ADMIN_PASSWORD"):
+        from .pg import Postgres
+        postgres = Postgres(env.get("PG_ADMIN_HOST", "127.0.0.1"), int(env.get("PG_ADMIN_PORT", "5432")),
+                            env.get("PG_ADMIN_USER", "postgres"), env["PG_ADMIN_PASSWORD"],
+                            env.get("PG_ADMIN_DB", "postgres"))
+    engine = Engine(root, images, env.get("ALLOW_EGRESS") == "1", env.get("APP_RUNTIME", "runc"),
+                    env.get("PG_CONTAINER", "") if postgres else "")
     service = Service(accounts, engine, env.get("APP_DOMAIN", ""), env.get("API_HOST", ""),
                       int(env.get("MAX_RUNNING", "32")),
                       caddy_admin=env.get("CADDY_ADMIN_URL") or "http://127.0.0.1:2019",
-                      caddy_listen=env.get("CADDY_LISTEN", ""))
+                      caddy_listen=env.get("CADDY_LISTEN", ""), postgres=postgres)
     await engine.check()
     bot = application(env["BOT_TOKEN"], Cabinet(service, env["PAYMENT_SUPPORT"], env.get("TERMS_URL", "")))
     server = uvicorn.Server(uvicorn.Config(

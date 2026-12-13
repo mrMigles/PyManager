@@ -1,80 +1,148 @@
-# Moving running PyManager apps to SaaS
+# Moving from PyManager 1.x to 2.0
 
-This is a controlled restart. The importer copies files and configuration into one Telegram owner's cabinet. It cannot transfer process memory, open connections or in-flight work. The old bot remains available for rollback. Budget downtime for a final snapshot, dependency installation and health checks.
+2.0 replaces the old `script-bot` service in the same Portainer stack and keeps the same Telegram bot token. The owner's apps are imported into the owner's account: source, files the apps wrote, environment variables, Git origins and existing PostgreSQL databases. It is a controlled restart. Process memory and open connections are not transferred.
 
-## 1. Prepare the worker
+Throughout this guide `OWNER_ID` is your numeric Telegram ID, the old data lives in `/root/volumes/py-manager`, and the PostgreSQL container is `py-manager-postgres`. Run the shell commands as root on the Docker host.
 
-Follow [SAAS.md](SAAS.md) for a dedicated Linux worker, firewall, runtime images, bot token and support contact. Use a separate bot token for the controller. Set `FULL_ACCESS_IDS` to include the legacy owner's Telegram ID if they need up to 20 apps without payment. Free allows one. There is no migration bypass. Confirm pilot admission, capacity and available RAM. Use `--only ID` repeatedly for a smaller batch.
+## 0. Keep automatic deploys off
 
-Keep the old and new storage separate. On the worker, set `LEGACY_DATA_DIR` in the Compose environment to an absolute, private snapshot directory, for example `/srv/legacy-snapshot`. The migration service mounts it read-only at `/legacy`. The default path is the original Compose volume `/root/volumes/py-manager`. The importer runs without network, Docker socket or bot token. The control container never mounts the snapshot.
+The `deploy` job runs only when the repository variable `AUTO_DEPLOY` is `true`. Leave it unset until step 5, so a push only builds `ghcr.io/mrmigles/py-manager:latest`. From that moment `latest` is 2.0: do not use "Pull and redeploy" on the old stack before the cutover. The last 1.x image is `ghcr.io/mrmigles/py-manager:d1d51cbf7d56e8f89afd2066b98dcf650a16fe1c`.
 
-Back up the original data directory, PostgreSQL and any existing SaaS database **with its revision folders**. Use a consistent snapshot or stop writes while copying. Keep secrets and backups out of the repository.
-
-## 2. Capture the running set
-
-On the original Linux host, run the following from the checked-out project. The default container name is `script-bot`. Use a new private staging directory outside the data volume.
+## 1. Back up
 
 ```sh
-set -eu
 umask 077
-stage=$(mktemp -d)
-docker exec -i script-bot python - < deploy/legacy_running.py > "$stage/running.json"
-cat "$stage/running.json"
+tar -C /root/volumes -czf /root/pymanager-1x-$(date +%F).tgz py-manager
+docker exec py-manager-postgres pg_dumpall -U postgres | gzip > /root/pymanager-pg-$(date +%F).sql.gz
 ```
 
-Compare the listed IDs with the legacy Telegram `/list` output. The helper matches the original bot's direct Python children at PID 1 to registered paths and binds the list to the owner and exact metadata. It exports no arguments, credentials or process IDs. A custom init process, rewritten command line or detached worker may prevent detection. For those cases use explicit `--queue ID` options instead. The metadata fingerprint checks consistency. It cannot authenticate an untrusted snapshot.
-
-Copy `meta.json`, `scripts/`, `apps/`, `mounts/` and the top-level `requirements.txt` if present into the snapshot root. Keep the helper's `running.json` alongside `meta.json`. Transfer this private directory securely to the worker. Use a preliminary copy for rehearsal. Freeze configuration changes and capture the running list again immediately before stopping the old bot for final cutover.
-
-## 3. Preview
-
-Run on the SaaS host from the project directory. Export `OWNER_ID` in the shell using the original numeric Telegram ID. Compose reads its own settings from `.env`. Review the legacy global variables before allowing them to be copied into every selected app. Remove sensitive controller-only entries from the working snapshot before importing. If editing metadata, use explicit queue IDs instead of the original fingerprint.
+## 2. Prepare the host
 
 ```sh
-set -eu
-: "${OWNER_ID:?Export the legacy Telegram owner ID}"
-docker compose -f compose.saas.yml build control migrate
-docker compose -f compose.saas.yml run --rm migrate \
-  --owner "$OWNER_ID" --include-global-env --running-file /legacy/running.json
+install -d -m 0700 /srv/pymanager /root/pm-migration
+ip route | grep -E '10\.(21[6-9]|22[0-3])\.' || echo "10.216.0.0/13 is free"
+ss -ltnp | grep -E ':(8080|8081|2020|5432) ' || echo "ports are free"
+docker pull python:3.13-slim
+docker pull node:22-bookworm-slim
+docker pull caddy:2-alpine
+docker pull ghcr.io/mrmigles/py-manager:latest
 ```
 
-The preview checks an in-memory copy of the destination database and creates no app revisions. Review every proposed name, entry point, file count and action. Name collisions receive a deterministic suffix. Resolve errors in the working copy and preview again. Omit `--running-file` for a stopped import. `--queue-autostart` selects the saved startup preference, which can differ from what was running. Combining selectors takes their union.
+If 5432 is taken on the host, set `PG_HOST_PORT` in the stack. If 8080, 8081 or 2020 are taken, free them first.
 
-| Legacy data | SaaS behavior |
+Install the firewall rules from [deploy/worker.nft](deploy/worker.nft). They stop apps from opening connections to the host, private networks (including the old Compose network) and each other, allow outbound HTTP/HTTPS, and allow each app to reach PostgreSQL on 5432 only inside its own network.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mrMigles/PyManager/main/deploy/worker.nft -o /etc/nftables.d/pymanager.nft
+nft -c -f /etc/nftables.d/pymanager.nft
+nft -f /etc/nftables.d/pymanager.nft
+nft list table inet pymanager
+```
+
+Make sure the file is loaded at boot, for example with `include "/etc/nftables.d/*.nft"` in `/etc/nftables.conf` and `systemctl enable nftables`. Check that `nft list table inet pymanager` still shows the rules after a Docker restart.
+
+### Public URLs (optional, can be done later)
+
+Point `api.example.net` and `*.apps.example.org` at the host, add the block below to your Caddyfile and reload Caddy. Then set `API_HOST` and `APP_DOMAIN` in the stack (step 4). Caddy only issues certificates for names the controller confirms.
+
+```caddyfile
+{
+	on_demand_tls {
+		ask http://127.0.0.1:8080/caddy/ask
+	}
+}
+
+api.example.net {
+	reverse_proxy 127.0.0.1:8080
+}
+
+*.apps.example.org {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:8081
+}
+```
+
+## 3. Preview while 1.x keeps running
+
+```sh
+OWNER_ID=123456789   # your Telegram ID
+cd /root/pm-migration
+curl -fsSL https://raw.githubusercontent.com/mrMigles/PyManager/main/deploy/legacy_running.py -o legacy_running.py
+docker exec -i script-bot python - < legacy_running.py > running.json
+docker exec py-manager-postgres psql -U postgres -d postgres -AtX -c \
+  "SELECT coalesce(json_object_agg(app_id, json_build_object('db_name',db_name,'username',username,'password',password)),'{}') FROM pymanager.registry" \
+  > pg.json || echo '{}' > pg.json
+chmod 600 running.json pg.json
+cat running.json
+
+migrate() {
+  docker run --rm --network none --cap-drop ALL --cap-add CHOWN \
+    -e FULL_ACCESS_IDS="$OWNER_ID" -e PILOT_IDS="$OWNER_ID" \
+    -v /srv/pymanager:/srv/pymanager \
+    -v /root/volumes/py-manager:/legacy:ro \
+    -v /root/pm-migration:/migration:ro \
+    ghcr.io/mrmigles/py-manager:latest python -m saas.migrate \
+    --owner "$OWNER_ID" --include-global-env \
+    --pg-registry /migration/pg.json --running-file /migration/running.json "$@"
+}
+migrate
+```
+
+`running.json` lists the apps that are running now; they are started again after the import. Compare it with `/list` in the old bot. The preview writes nothing. It prints every app with its new name, entry file, file count, whether it gets Git sync, PostgreSQL and persistent data, and notes. Fix every error it reports in the old bot and preview again. Drop `--include-global-env` only if the old global variables must not be copied into every app. Add `--only ID` to import a subset.
+
+What is carried over:
+
+| 1.x | 2.0 |
 | --- | --- |
-| Standalone Python script | Copies only its own file as main.py. Move shared sibling modules into a project first. |
-| Archive and Git project | Copies the current apps/ID tree and preserves the selected nested entry point. Skips Git internals, virtual environments, caches and node_modules. No ongoing Git sync. |
-| Mounted text files | Overlay the project root once. Later replacements must supply them again. |
-| Dependencies | Combines shared requirements, legacy pip_packages and project requirements. Packages inherited from the old bot image must be explicitly declared if needed. Review pins and enable approved egress for pip before launching. |
-| Variables | Uses reviewed global values, optional per-app base values and legacy overrides in that order. Expands references in overrides once. Missing references block the batch. The controller's environment is never copied. |
-| Postgres | Database contents and the legacy credential registry stay in PostgreSQL. Supply new reachable, least-privilege app credentials separately. |
-| Local databases, logs and versions | No persistent volume migration or historical log import. Move writable state to a durable service before cutover. |
+| Standalone script | Its own `.py` file becomes `main.py`. Sibling files in the shared scripts folder are not copied. |
+| Archive app | The whole app folder (without venv, caches, `.git`, `node_modules`) becomes the first version and is copied into `/app` on the first start. |
+| GitHub app | The Git checkout becomes the first version, the rest of the app folder is copied into `/app`, and Sync from Git keeps working. |
+| Dependencies | Shared requirements, `/pip` packages and the app's `requirements.txt` are combined. They are installed in the container on the first start. |
+| Variables | Global values, then per-app values. References such as `$PG_HOST` are expanded once during the import. The old bot's own variables (`BOT_TOKEN`, admin passwords) are never passed to apps. |
+| PostgreSQL | The app keeps its database and credentials. `PG_HOST` is now `postgres` inside the app's network. Imported databases are never dropped, even if the app is deleted. |
+| Version history, logs | Not imported. New versions are recorded from now on. |
 
-The source limit is 128 UTF-8 files and 512 KiB per app. Unsupported paths, links, binary files and missing entry points block the selected batch. Public URLs are disabled on imported apps. Remove reserved HOME and PORT entries from the working copy and review HTTP exposure in Settings. Container filesystem changes are ephemeral.
+Limits per app: 5000 files and 100 MiB of source, 1 GiB RAM and 1 CPU on the owner's plan, outbound traffic only to public HTTP/HTTPS addresses. Apps that need other outbound ports or private addresses need an adjusted firewall.
 
-For previously provisioned databases, use a protected JSON file outside the source trees such as `/legacy/app-env.json`, keyed by original app ID. Each value is an object containing string variables such as PG_DATABASE, PG_USERNAME, PG_PASSWORD, PG_HOST and PG_PORT. Add `--app-env /legacy/app-env.json` to both preview and apply. Direct reads of PG variables from Python cannot be inferred from metadata. Review these apps even when preview passes. The old Compose hostname `postgres` does not automatically resolve in tenant networks. The default worker blocks private networking and database ports. Arrange isolated connectivity and verify it before moving a database client. Never supply PG_ADMIN credentials.
+## 4. Cut over
 
-## 4. Cut over once
-
-Drain work and stop the old app instances. For a full migration, `docker stop script-bot` on the legacy host stops the bot while leaving its PostgreSQL container alone. For a partial migration disable autostart for the selected apps, capture the running list, then stop those apps in the legacy controls. Confirm they cannot start again. Refresh the snapshot after shutdown, preserving the last verified running list. Re-run preview with the final snapshot. If metadata changed, review the IDs and use explicit queue selections.
-
-Stop the SaaS controller for the write window. Existing Docker apps run independently, so keep this window short and monitor them. Apply takes the same exclusive lock as the controller.
+Freeze changes in the old bot. Then capture the running set again, stop the old bot and apply the import while nothing else writes to `/srv/pymanager`:
 
 ```sh
-docker compose -f compose.saas.yml stop control
-docker compose -f compose.saas.yml run --rm migrate \
-  --owner "$OWNER_ID" --include-global-env --running-file /legacy/running.json \
-  --apply --legacy-stopped
-docker compose -f compose.saas.yml up -d control
-docker compose -f compose.saas.yml logs --tail=100 control
+cd /root/pm-migration
+docker exec -i script-bot python - < legacy_running.py > running.json
+docker stop script-bot
+migrate --apply --legacy-stopped
 ```
 
-Use the same selection and override flags as preview. For the HTTPS stack also start Caddy with `docker compose -f compose.saas.yml --profile https up -d`. The confirmation flag is an operator assertion. The worker cannot inspect the old host.
+The old bot's apps were its child processes, so they stop with it. The import runs without network access and never modifies the old data, which is mounted read-only.
 
-Without a queue selection, imported apps remain inactive until started from the dashboard or Telegram. A later matching import can queue untouched imported apps. On reconciliation the controller consumes queued starts once through its usual runtime, account and capacity checks. A failed start must be reviewed and retried manually. This does not enable permanent autostart. Import success confirms storage only. Verify each container's logs, outbound dependencies, database connectivity and application behavior before moving traffic.
+In Portainer open **Stacks → (your stack) → Editor**:
 
-## 5. Retry and rollback
+1. Replace the contents with `docker-compose.yml` from the repository.
+2. Under **Environment variables** keep `BOT_TOKEN`, `OWNER_ID`, `PG_ADMIN_PASSWORD` (and `PG_ADMIN_USER` if you set it). Optionally add `API_HOST`, `APP_DOMAIN`, `BOT_USERNAME`, `PAYMENT_SUPPORT`, `PILOT_IDS`, `TERMS_URL`, `PG_HOST_PORT`. `PILOT_IDS` defaults to the owner only.
+3. Turn on **Prune services** (removes `script-bot`) and **Re-pull image**, then **Update the stack**.
 
-Re-running the same import leaves previously imported apps untouched. The ledger binds each legacy ID to one owner and source fingerprint. Changed inputs or a different owner fail the batch. Use normal stopped-app replacement for intentional updates. Deleting a destination app removes its mapping. Validation and write failures roll back the batch and clean up its newly staged folders. A host crash can leave unreferenced folders. Inspect those against SQLite before cleanup.
+The controller starts, attaches PostgreSQL to the apps that use it and starts the apps from `running.json` through the normal limits. Check:
 
-For rollback, stop new copies or cancel queued starts with Stop in the SaaS controls **before** restarting legacy processes. Stopping only the controller leaves Docker apps running. Verify no duplicate pollers or consumers remain. Reconcile any writes made after cutover, restore routing, and restart the old bot. Manually restart previously running apps that lacked autostart. Preserve both backups until verification is complete.
+```sh
+docker ps --filter label=io.pymanager.saas
+docker logs --tail=100 $(docker ps -qf label=com.docker.compose.service=control)
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+In Telegram send `/menu`. Open each app, check **Logs**, and start the ones that were not running if needed. A failed queued start shows as `failed`. Fix it and press Start.
+
+## 5. Turn on automatic deploys
+
+In GitHub open **Settings → Secrets and variables → Actions → Variables** and create `AUTO_DEPLOY` with the value `true`. From now on every push to `main` updates the stack.
+
+## Rollback
+
+1. Stop the 2.0 apps: press Stop in the bot, or `docker rm -f $(docker ps -aq --filter label=io.pymanager.saas)`.
+2. In Portainer put back the old Compose file (`git show d1d51cbf7d56e8f89afd2066b98dcf650a16fe1c:docker-compose.yml` plus the `pg-backup` service), change the bot image to `ghcr.io/mrmigles/py-manager:d1d51cbf7d56e8f89afd2066b98dcf650a16fe1c`, turn on **Prune services** and update the stack.
+3. The old data was never modified. Writes that 2.0 apps made to `/app` or PostgreSQL after the cutover stay where they are and must be reconciled by hand.
+
+Running the import again is safe: already imported apps are left untouched, and a changed snapshot for an imported app is refused instead of overwriting it. To redo an app, delete it in 2.0 and run the import again.

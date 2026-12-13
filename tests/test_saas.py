@@ -2,6 +2,7 @@
 import asyncio
 import io
 import json
+import tarfile
 import zipfile
 from dataclasses import replace
 from types import SimpleNamespace
@@ -24,10 +25,17 @@ class Fake:
     egress = False
 
     def __init__(self, root):
-        self.root, self.active = root, set()
+        self.root, self.active, self.env, self.links = root, set(), {}, set()
 
-    async def launch(self, app, plan):
+    async def launch(self, app, plan, extra_env=None):
         self.active.add(app["id"])
+        self.env[app["id"]] = extra_env
+
+    async def linked(self):
+        return self.links.copy()
+
+    async def link_postgres(self, key, slot):
+        self.links.add(key)
 
     async def remove(self, key):
         self.active.discard(key)
@@ -288,7 +296,9 @@ async def test_replacement_rollback_and_stable_url(svc):
     await svc.action(1, key, "stop")
     changed = await svc.create(1, dict(spec, files={"main.py": "print(2)"}), replace=key)
     assert original["url"] == changed["url"]
-    assert [p.read_text() for p in source.glob("*/main.py")] == ["print(2)"]
+    current = source / svc.accounts.app(1, key)["spec"].split('"_revision": "')[1][:24]
+    assert (current / "main.py").read_text() == "print(2)"
+    assert sorted(p.read_text() for p in source.glob("*/main.py")) == ["print(1)", "print(2)"]
 
 
 async def test_watchdog_recovers_after_control_restart(svc):
@@ -431,3 +441,159 @@ async def test_existing_free_apps_over_limit_are_stopped_without_deletion(svc):
     assert (svc.engine.root / keys[1]).exists()
     with pytest.raises(Problem, match="slots"):
         await svc.action(1, keys[1], "start")
+
+
+def tarball(files: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo("repo-abc123/" + name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        link = tarfile.TarInfo("repo-abc123/bots/evil")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        tar.addfile(link)
+    return buf.getvalue()
+
+
+class FakePostgres:
+    def __init__(self):
+        self.created, self.dropped = [], []
+
+    def provision(self, key):
+        self.created.append(key)
+        return dict(db_name="pm_" + key, username="pm_" + key, password="secret-pw")
+
+    def drop(self, db_name, username):
+        self.dropped.append(db_name)
+
+
+async def test_git_sync_revisions_and_rollback(svc):
+    repo = {"bots/main.py": "print('v1')", "bots/.git/config": "x", "README.md": "skip"}
+    fetched = []
+
+    async def fetch(git):
+        fetched.append(git)
+        return tarball(repo)
+
+    svc.fetch = fetch
+    spec = dict(name="gitbot", kind="python", git={"url": "https://github.com/me/repo.git", "path": "/bots/"})
+    app = await svc.create(1, spec)
+    key = app["id"]
+    assert app["git"] == {"url": "https://github.com/me/repo", "branch": "", "path": "bots"}
+    first = app["revision"]
+    folder = svc.engine.root / key / first
+    assert (folder / "main.py").read_text() == "print('v1')"
+    assert not (folder / ".git").exists() and not (folder / "README.md").exists()
+    assert not (folder / "evil").exists()
+    await svc.action(1, key, "start")
+    repo["bots/main.py"] = "print('v2')"
+    synced = await svc.sync(1, key)
+    assert synced["revision"] != first and synced["state"] == "running"
+    assert (svc.engine.root / key / synced["revision"] / "main.py").read_text() == "print('v2')"
+    with pytest.raises(Problem, match="not found"):
+        await svc.sync(2, key)
+    svc.accounts.plans["free"] = replace(svc.accounts.plans["free"], slots=2)
+    with pytest.raises(Problem, match="Not a Git"):
+        await svc.sync(1, (await svc.create(1, dict(SPEC, name="plain")))["id"])
+    history = svc.revisions(1, key)
+    assert [r["current"] for r in history] == [True, False]
+    back = await svc.rollback(1, key, first)
+    assert back["revision"] == first and back["state"] == "running"
+    with pytest.raises(Problem, match="not found"):
+        await svc.rollback(2, key, first)
+    with pytest.raises(Problem, match="Unknown revision"):
+        await svc.rollback(1, key, "../../etc")
+    for _ in range(7):
+        await svc.sync(1, key)
+    assert len(svc.revisions(1, key)) == 5
+    assert len([p for p in (svc.engine.root / key).iterdir() if p.name != "app"]) == 5
+    repo["bots/other.py"] = "x"
+    del repo["bots/main.py"]
+    with pytest.raises(Problem, match="Entry file"):
+        await svc.sync(1, key)
+    assert len(svc.revisions(1, key)) == 5
+    for bad in ("http://github.com/a/b", "https://gitlab.com/a/b", "https://github.com/a/b/../c",
+                "https://github.com/a/b?x"):
+        with pytest.raises(Problem):
+            await svc.create(1, dict(spec, name="bad", git={"url": bad}))
+
+
+async def test_postgres_provisioning_and_relink(svc):
+    svc.postgres = FakePostgres()
+    key = (await svc.create(1, SPEC))["id"]
+    with pytest.raises(Problem, match="postgres"):
+        await svc.configure(1, key, {"postgres": "yes"})
+    assert (await svc.configure(1, key, {"postgres": True}))["postgres"]
+    await svc.action(1, key, "start")
+    env = svc.engine.env[key]
+    assert env["PG_HOST"] == "postgres" and env["PG_PASSWORD"] == "secret-pw"
+    assert "secret-pw" not in json.dumps(svc.cabinet(1))
+    await svc.action(1, key, "restart")
+    assert svc.postgres.created == [key]
+    await svc.reconcile()
+    assert key in svc.engine.links
+    await svc.action(1, key, "delete")
+    assert svc.postgres.dropped == ["pm_" + key]
+    assert not svc.db.execute("SELECT * FROM databases").fetchall()
+    svc.postgres = None
+    other = (await svc.create(1, SPEC))["id"]
+    with pytest.raises(Problem, match="not configured"):
+        await svc.configure(1, other, {"postgres": True})
+
+
+def test_container_storage_and_postgres_link(tmp_path):
+    engine = Engine(tmp_path, {"demo": "example:test"}, False, "runc", "py-manager-postgres")
+    spec = dict(kind="python", entry="src/bot.py", _revision="a" * 24)
+    accounts = Accounts(tmp_path / "db", set(), (250, 650))
+    plan = accounts.plans["free"]
+    accounts.db.close()
+    cfg = engine.config("k" * 20, spec, plan, 3, {"PG_HOST": "postgres"})
+    mounts = {m["Target"]: m for m in cfg["HostConfig"]["Mounts"]}
+    assert mounts["/source"]["ReadOnly"] and not mounts["/app"]["ReadOnly"]
+    assert mounts["/app"]["Source"] == str(tmp_path / ("k" * 20) / "app")
+    assert cfg["WorkingDir"] == "/app" and cfg["User"] == "10001:10001"
+    assert "PG_HOST=postgres" in cfg["Env"] and cfg["Cmd"][-1] == "src/bot.py"
+    image = engine.config("k" * 20, dict(kind="docker", image="demo"), plan, 3)
+    assert image["HostConfig"]["Mounts"][0]["Target"] == "/data"
+    engine.prepare("k" * 20)
+    assert (tmp_path / ("k" * 20) / "app").is_dir()
+
+
+
+async def test_bot_git_versions_and_api_routes(svc):
+    async def fetch(git):
+        return tarball({"app/main.py": "print(1)", "app/requirements.txt": "requests"})
+
+    svc.fetch = fetch
+    cabinet = Cabinet(svc, "@support")
+    msg = SimpleNamespace(reply_text=AsyncMock(), text="/git bot https://github.com/me/repo/tree/dev/app",
+                          document=None, successful_payment=None)
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=msg,
+                             effective_chat=SimpleNamespace(type="private", id=1),
+                             pre_checkout_query=None, callback_query=None, edited_message=None)
+    await cabinet.handle(update, SimpleNamespace(bot=AsyncMock()))
+    text = msg.reply_text.await_args.args[0]
+    assert "Git: https://github.com/me/repo @ dev /app" in text and "PostgreSQL: off" in text
+    key = svc.accounts.apps(1)[0]["id"]
+    buttons = [b.callback_data for row in msg.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+               for b in row]
+    assert {"sync " + key, "versions " + key, "pg " + key} <= set(buttons)
+    edit = AsyncMock()
+    update.callback_query = SimpleNamespace(answer=AsyncMock(), edit_message_text=edit, data="versions " + key)
+    await cabinet.handle(update, SimpleNamespace(bot=AsyncMock()))
+    rollback = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert rollback.startswith("rollback " + key) and len(rollback.encode()) <= 64
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=API(svc, "scrape")),
+                                 base_url="http://test") as client:
+        token = svc.accounts.rotate(1)
+        auth = {"Authorization": "Bearer " + token}
+        revisions = (await client.get(f"/v1/apps/{key}/revisions", headers=auth)).json()
+        assert revisions[0]["current"]
+        assert (await client.post(f"/v1/apps/{key}/sync", headers=auth)).status_code == 200
+        back = await client.post(f"/v1/apps/{key}/rollback", headers=auth,
+                                 json={"revision": revisions[0]["revision"]})
+        assert back.json()["revision"] == revisions[0]["revision"]
+        other = {"Authorization": "Bearer " + svc.accounts.rotate(2)}
+        assert (await client.get(f"/v1/apps/{key}/revisions", headers=other)).status_code == 404
