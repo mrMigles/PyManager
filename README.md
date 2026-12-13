@@ -1,4 +1,7 @@
 # PyManager 🤖🧰
+
+**Multi-tenant hosting** is available as a separate [SaaS pilot](SAAS.md) with Docker isolation, Telegram Stars, a web console, resource dashboards, an HTTP API and Caddy. The instructions below apply to the original single-owner bot.
+
 A Telegram bot to manage Python scripts and apps from chat: upload/edit, run/stop/restart, logs, env vars, autostart, version rollback, and basic monitoring.
 
 ![alt text](image.png)

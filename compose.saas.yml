@@ -1,0 +1,51 @@
+name: pymanager-saas
+services:
+  control:
+    build:
+      context: .
+      dockerfile: Dockerfile.saas
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /srv/pymanager:/srv/pymanager
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?Set a separate Telegram bot token}
+      PAYMENT_SUPPORT: ${PAYMENT_SUPPORT:?Set a payment support contact}
+      FULL_ACCESS_IDS: ${FULL_ACCESS_IDS:-}
+      OPERATOR_IDS: ${OPERATOR_IDS:-}
+      BOT_USERNAME: ${BOT_USERNAME:-}
+      PILOT_IDS: ${PILOT_IDS:-}
+      TERMS_URL: ${TERMS_URL:-}
+      PRO_STARS: ${PRO_STARS:-250}
+      SCALE_STARS: ${SCALE_STARS:-650}
+      MAX_RUNNING: ${MAX_RUNNING:-32}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      API_HOST: ${API_HOST:-}
+      APP_DOMAIN: ${APP_DOMAIN:-}
+      APP_RUNTIME: ${APP_RUNTIME:-runc}
+      ALLOW_EGRESS: ${ALLOW_EGRESS:-0}
+      IMAGES_JSON: ${IMAGES_JSON:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 20s
+      retries: 3
+    stop_grace_period: 45s
+
+  caddy:
+    image: caddy:2-alpine
+    network_mode: host
+    restart: unless-stopped
+    profiles: [https]
+    command: ["caddy", "run"]
+    volumes:
+      - certificates:/data
+      - config:/config
+
+volumes:
+  certificates:
+  config:

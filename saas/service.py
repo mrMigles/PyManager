@@ -1,0 +1,286 @@
+"""Lifecycle and reconciliation shared by the two control surfaces."""
+import asyncio
+import json
+import logging
+import re
+import secrets
+import shutil
+import sqlite3
+import time
+from collections import deque
+
+import httpx
+
+from .accounts import Accounts, Problem
+from .engine import Engine, network, validate, validate_settings
+
+log = logging.getLogger(__name__)
+
+
+class Service:
+    """One control process per dedicated worker and SQLite database."""
+
+    def __init__(self, accounts: Accounts, engine: Engine, domain: str = "",
+                 api_host: str = "", capacity: int = 32, clock=time.time):
+        self.accounts, self.engine, self.clock = accounts, engine, clock
+        self.db = accounts.db
+        self.domain, self.api_host, self.capacity = domain, api_host, capacity
+        for host in (domain, api_host):
+            if host and not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}", host):
+                raise ValueError("Invalid DNS name")
+        if domain and (not api_host or api_host == domain or api_host.endswith("." + domain)):
+            raise ValueError("Keep the API outside the app domain")
+        self.lock = asyncio.Lock()
+        self.last_ok = None
+        self.last_routes = None
+        self.last_sync = 0
+        self.samples = {}
+        self.history = deque(maxlen=360)
+        self.failed_checks = 0
+
+    def view(self, row) -> dict:
+        """Render a cabinet entry without exposing secrets or source code."""
+        spec = json.loads(row["spec"])
+        url = f"https://{row['id']}.{self.domain}" if spec.get("port") and self.domain else None
+        return dict(id=row["id"], name=row["name"], kind=spec["kind"], image=spec.get("image"),
+                    state=row["state"], started=row["started"], tier=row["tier"], url=url,
+                    port=spec.get("port"), env_keys=sorted(spec.get("env", {})))
+
+    def cabinet(self, uid: int) -> dict:
+        """Build a tenant-only overview."""
+        return dict(account=self.accounts.profile(uid, self.clock()),
+                    apps=[self.view(a) for a in self.accounts.apps(uid)],
+                    images=sorted(self.engine.images), egress=self.engine.egress)
+
+    def _stage(self, directory, files):
+        if files:
+            directory.mkdir(mode=0o755, parents=True)
+            for name, text in files.items():
+                path = directory / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+    async def create(self, uid: int, spec: dict, replace: str | None = None) -> dict:
+        """Stage a revision, then switch the pointer in a single transaction."""
+        validate(spec, self.engine.images)
+        if spec.get("port") and not self.domain:
+            raise Problem("Public URLs are disabled")
+        async with self.lock:
+            old = None
+            if replace is not None:
+                old = self.accounts.app(uid, replace)
+                if old["started"] is not None or old["state"] == "stopping":
+                    raise Problem("Stop the app before replacing it", 409)
+            elif len(self.accounts.apps(uid)) >= self.accounts.profile(uid, self.clock())["slots"]:
+                raise Problem("App limit reached", 409)
+            key = replace if old is not None else secrets.token_hex(10)
+            data = {k: v for k, v in spec.items() if k != "files"}
+            data["_revision"] = secrets.token_hex(12)
+            directory = self.engine.root / key / data["_revision"]
+            try:
+                await asyncio.to_thread(self._stage, directory, spec.get("files"))
+                if old is not None and old["state"] == "exited":
+                    await self.engine.remove(key)
+                with self.db:
+                    if old is None:
+                        cursor = self.db.execute("INSERT INTO apps(id,uid,name,spec) VALUES(?,?,?,?)",
+                                                 (key, uid, spec["name"], json.dumps(data)))
+                        if cursor.lastrowid >= 65536:
+                            raise Problem("Network pool exhausted", 503)
+                    else:
+                        self.db.execute("UPDATE apps SET name=?,spec=?,state='stopped' WHERE id=? AND uid=?",
+                                        (spec["name"], json.dumps(data), key, uid))
+            except Exception as exc:
+                await asyncio.to_thread(shutil.rmtree, directory if old is not None else directory.parent, True)
+                if isinstance(exc, sqlite3.IntegrityError):
+                    raise Problem("Name already in use", 409) from exc
+                raise
+            if old is not None:
+                obsolete = directory.parent / json.loads(old["spec"])["_revision"]
+                await asyncio.to_thread(shutil.rmtree, obsolete, True)
+            return self.view(self.accounts.app(uid, key))
+
+    async def configure(self, uid: int, key: str, changes: dict) -> dict:
+        """Patch only selected settings without returning stored values."""
+        if not isinstance(changes, dict) or not changes or changes.keys() - {"env", "port", "name"}:
+            raise Problem("Expected environment, name or port")
+        async with self.lock:
+            row = self.accounts.app(uid, key)
+            if row["started"] is not None or row["state"] == "stopping":
+                raise Problem("Stop the app before changing settings", 409)
+            spec = json.loads(row["spec"])
+            updates = changes.get("env", {})
+            if not isinstance(updates, dict):
+                raise Problem("Expected a map of environment variables")
+            env = spec.setdefault("env", {})
+            for var, value in updates.items():
+                if value is None:
+                    env.pop(var, None)
+                else:
+                    env[var] = value
+            if "port" in changes:
+                if changes["port"] is not None and not self.domain:
+                    raise Problem("Public URLs are disabled")
+                spec["port"] = changes["port"]
+            spec["name"] = changes.get("name", spec["name"])
+            validate_settings(spec)
+            try:
+                with self.db:
+                    self.db.execute("UPDATE apps SET name=?, spec=? WHERE uid=? AND id=?",
+                                    (spec["name"], json.dumps(spec), uid, key))
+            except sqlite3.IntegrityError as exc:
+                raise Problem("Name already in use", 409) from exc
+            return self.view(self.accounts.app(uid, key))
+
+    def _state(self, key, state):
+        with self.db:
+            self.db.execute("UPDATE apps SET state=? WHERE id=?", (state, key))
+
+    async def _stop(self, app, state="stopped"):
+        self._state(app["id"], "stopping")
+        await self.engine.remove(app["id"])
+        self.accounts.close_run(app, self.clock(), state)
+
+    async def _start(self, app):
+        uid, key = app["uid"], app["id"]
+        if app["started"] is not None:
+            raise Problem("Already active", 409)
+        profile = self.accounts.profile(uid, self.clock())
+        if profile["remaining_seconds"] == 0:
+            raise Problem("Daily runtime exhausted", 429)
+        if key not in [a["id"] for a in self.accounts.apps(uid)[:profile["slots"]]]:
+            raise Problem("Outside current plan slots", 409)
+        if self.db.execute("SELECT count(*) FROM apps WHERE started IS NOT NULL").fetchone()[0] >= self.capacity:
+            raise Problem("Worker at capacity", 503)
+        await self.engine.remove(key)
+        with self.db:
+            self.db.execute("UPDATE apps SET started=?,tier=?,state='starting' WHERE id=?",
+                            (self.clock(), profile["tier"], key))
+        try:
+            await self.engine.launch(app, self.accounts.plans[profile["tier"]])
+        except Exception:
+            await self._stop(self.accounts.app(uid, key), "failed")
+            raise
+        self._state(key, "running")
+
+    async def action(self, uid: int, key: str, verb: str) -> dict:
+        """Serialize mutations and recheck ownership inside the lock."""
+        if verb in ("logs", "stats"):
+            app = self.accounts.app(uid, key)
+            if verb == "logs" and app["state"] in ("running", "exited"):
+                return {"logs": await self.engine.logs(key)}
+            if verb == "stats" and app["state"] == "running":
+                return await self.engine.stats(key)
+            raise Problem("No live data for this app", 409)
+        async with self.lock:
+            app = self.accounts.app(uid, key)
+            if verb in ("stop", "restart", "delete"):
+                await self._stop(app)
+                app = self.accounts.app(uid, key)
+            if verb == "delete":
+                directory = self.engine.root / key
+                if directory.exists():
+                    await asyncio.to_thread(shutil.rmtree, directory)
+                with self.db:
+                    self.db.execute("DELETE FROM apps WHERE id=?", (key,))
+                return {"deleted": key}
+            if verb in ("start", "restart"):
+                await self._start(app)
+            elif verb != "stop":
+                raise Problem("Unknown operation", 404)
+            return self.view(self.accounts.app(uid, key))
+
+    def routes(self) -> str:
+        """Generate a complete Caddyfile for a dedicated host-network proxy."""
+        blocks = [f"{self.api_host} {{\n reverse_proxy 127.0.0.1:8080\n}}"]
+        for row in self.db.execute("SELECT * FROM apps WHERE state='running' ORDER BY slot"):
+            port = json.loads(row["spec"]).get("port")
+            if port:
+                blocks.append(f"{row['id']}.{self.domain} {{\n reverse_proxy {network(row['slot'])[2]}:{port}\n}}")
+        return "\n".join(blocks)
+
+    async def _sync(self):
+        if not self.api_host:
+            return
+        config = self.routes()
+        if config == self.last_routes and self.clock() - self.last_sync < 60:
+            return
+        async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
+            result = await client.post("http://127.0.0.1:2019/load", content=config,
+                                       headers={"Content-Type": "text/caddyfile"})
+            result.raise_for_status()
+        self.last_routes, self.last_sync = config, self.clock()
+
+    async def reconcile(self) -> None:
+        """Recover interrupted operations, track exits and enforce paid/free limits."""
+        failed = False
+        async with self.lock:
+            running = await self.engine.running()
+            active = self.db.execute("SELECT * FROM apps WHERE started IS NOT NULL OR state='stopping'").fetchall()
+            for key in running - {row["id"] for row in active}:
+                if re.fullmatch("[0-9a-f]{20}", key):
+                    await self.engine.remove(key)
+            for app in active:
+                uid, key = app["uid"], app["id"]
+                profile = self.accounts.profile(uid, self.clock())
+                try:
+                    if app["state"] in ("stopping", "starting"):
+                        await self._stop(app, "interrupted")
+                    elif key not in running:
+                        self.accounts.close_run(app, self.clock(), "exited")
+                    elif not self.accounts.allowed(uid):
+                        await self._stop(app, "suspended")
+                    elif key not in {a["id"] for a in self.accounts.apps(uid)[:profile["slots"]]}:
+                        await self._stop(app, "plan_changed")
+                    elif app["tier"] != profile["tier"] or profile["remaining_seconds"] == 0:
+                        await self._stop(app, "plan_changed" if app["tier"] != profile["tier"] else "quota")
+                except Problem:
+                    failed = True
+                    log.exception("Cleanup failed for %s", key)
+        await self._sync()
+        if not failed:
+            self.last_ok = self.clock()
+        else:
+            self.failed_checks += 1
+
+    async def watch(self) -> None:
+        """Retry transient daemon and proxy failures without dropping the loop."""
+        while True:
+            try:
+                await self.reconcile()
+            except Exception:
+                self.failed_checks += 1
+                log.exception("Reconciliation failed")
+            await asyncio.sleep(5)
+
+    async def monitor(self) -> None:
+        """Sample Docker independently so slow stats never delay quota enforcement."""
+        limit = asyncio.Semaphore(4)
+
+        async def sample(key):
+            async with limit:
+                try:
+                    return key, await self.engine.stats(key)
+                except Exception:
+                    return key, {}
+
+        while True:
+            keys = [r[0] for r in self.db.execute("SELECT id FROM apps WHERE state='running'")]
+            self.samples = dict(await asyncio.gather(*(sample(key) for key in keys)))
+            self.history.append((int(self.clock()), self.samples))
+            await asyncio.sleep(20)
+
+    def metrics(self) -> str:
+        """Expose worker gauges and per-app samples without tenant IDs or names."""
+        values = dict(users=self.db.execute("SELECT count(*) FROM users").fetchone()[0],
+                      active=self.db.execute("SELECT count(*) FROM apps WHERE started IS NOT NULL").fetchone()[0],
+                      failed_checks_total=self.failed_checks,
+                      capacity=self.capacity, last_success_seconds=self.last_ok or 0)
+        for state, count in self.db.execute("SELECT state,count(*) FROM apps GROUP BY state"):
+            values["apps_" + state] = count
+        lines = [f"pymanager_{k} {v}\n" for k, v in values.items()]
+        for key, sample in self.samples.items():
+            for metric, value in dict(sample, sample_ok=int(bool(sample))).items():
+                if value is not None:
+                    lines.append(f'pymanager_app_{metric}{{app="{key}"}} {value}\n')
+        return "".join(lines)

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PyManager · Console</title>
+<link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script>
+</head><body>
+<section id="login">
+ <form id="auth" class="card">
+  <div class="brand"><i></i>PyManager</div>
+  <h1>Open your workspace</h1>
+  <p>Send <b>/web</b> to your Telegram bot for a one-time sign-in link, or use your API token from <b>/token</b>.</p>
+  <label>API token<input type="password" id="token" autocomplete="off" required placeholder="Paste your private token"></label>
+  <button class="primary">Sign in</button>
+  <small>Credentials stay in memory until you leave this page.</small>
+  <p id="authError" role="alert"></p>
+ </form>
+</section>
+<div id="shell" hidden>
+ <aside>
+  <div class="brand"><i></i>PyManager</div>
+  <nav id="nav" aria-label="Workspace"></nav>
+  <div class="identity"><div id="account"></div><button data-action="logout">Sign out</button></div>
+ </aside>
+ <main>
+  <header><span id="health"></span><span id="sync"></span><button data-action="refresh">Refresh</button></header>
+  <div id="content"></div>
+ </main>
+</div>
+<dialog id="editor">
+<form id="project">
+ <div class="split"><h2 id="editorTitle">New application</h2><button type="button" data-action="cancel">Cancel</button></div>
+ <div class="pair">
+ <label>Application name<input required maxlength="32" pattern="[a-z][a-z0-9\-]{0,31}" id="name" placeholder="my-service"></label>
+ <label>Runtime<select id="kind"><option value="python">Python 3.13</option><option value="npm">Node.js 22 · npm</option><option value="docker">Docker image</option></select></label>
+ </div>
+ <label id="catalog">Approved image<select id="image"></select></label>
+ <div id="sources">
+  <label>Project files<input type="file" id="files" multiple></label>
+  <div class="split"><small>UTF-8 files or a project folder · 512 KiB</small><button type="button" data-action="folder">Choose folder</button></div>
+  <input type="file" id="folder" webkitdirectory multiple hidden>
+  <label id="sourceLabel">main.py</label><textarea id="source" aria-labelledby="sourceLabel" rows="7" spellcheck="false"></textarea>
+  <small id="manifest"></small>
+ </div>
+ <label>Environment variables<textarea id="env" rows="3" placeholder="KEY=value, one per line" spellcheck="false" autocomplete="off"></textarea></label>
+ <label>Public HTTP port <input type="number" id="port" min="1024" max="65535" placeholder="Leave blank for a private app"></label>
+ <p id="notice"></p>
+ <div id="validation" role="alert"></div>
+ <button class="primary" id="save">Create application</button>
+</form>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

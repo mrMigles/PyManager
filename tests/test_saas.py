@@ -1,0 +1,412 @@
+"""Exercise both surfaces with a private SQLite database and a fake Docker worker."""
+import asyncio
+import io
+import json
+import zipfile
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from saas.accounts import Accounts, DAY, Problem
+from saas.api import API
+from saas.bot import Cabinet, application
+from saas.engine import Engine, network, unpack, validate
+from saas.service import Service
+
+SPEC = {"name": "hello", "kind": "python", "files": {"main.py": "print(1)"}}
+
+
+class Fake:
+    images = {"demo": "example:test"}
+    egress = False
+
+    def __init__(self, root):
+        self.root, self.active = root, set()
+
+    async def launch(self, app, plan):
+        self.active.add(app["id"])
+
+    async def remove(self, key):
+        self.active.discard(key)
+
+    async def running(self):
+        return self.active.copy()
+
+    async def logs(self, key):
+        return "private"
+
+    async def stats(self, key):
+        return {"pids": 1}
+
+
+@pytest.fixture
+def svc(tmp_path):
+    db = Accounts(tmp_path, {3}, (250, 650))
+    for uid in range(1, 4):
+        db.register(uid)
+    service = Service(db, Fake(tmp_path), "apps.example.org", "api.example.net")
+    service.now = 20000 * DAY + 100
+    service.clock = lambda: service.now
+    service._sync = AsyncMock()
+    yield service
+    db.db.close()
+
+
+async def test_tenant_api(svc):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=API(svc, "scrape")),
+                                base_url="http://test") as client:
+        assert (await client.get("/v1/me")).status_code == 401
+        assert (await client.get("/healthz")).status_code == 503
+        await svc.reconcile()
+        assert (await client.get("/healthz")).status_code == 200
+        client.headers["Authorization"] = "Bearer " + svc.accounts.rotate(1)
+        assert (await client.post("/v1/apps", json=dict(SPEC, uid=3))).status_code == 400
+        response = await client.post("/v1/apps", json=dict(SPEC, env={"KEY": "sensitive"}))
+        assert response.status_code == 201
+        key = response.json()["id"]
+        path = "/v1/apps/" + key
+        assert (await client.post(path + "/start")).status_code == 200
+        assert (await client.get(path + "/logs")).json() == {"logs": "private"}
+        assert "sensitive" not in (await client.get("/v1/me")).text
+        assert (await client.get("/metrics")).status_code == 401
+        svc.accounts.rotate(1)
+        assert (await client.get(path)).status_code == 401
+        client.headers["Authorization"] = "Bearer " + svc.accounts.rotate(3)
+        assert (await client.get("/v1/apps")).json() == []
+        for method, suffix in [("GET", ""), ("GET", "/logs"), ("GET", "/stats"),
+                               ("POST", "/stop"), ("POST", "/restart"), ("DELETE", "")]:
+            assert (await client.request(method, path + suffix)).status_code == 404
+        assert key in svc.engine.active
+        assert (await client.post("/v1/apps", json=SPEC)).status_code == 201
+        client.headers["Authorization"] = "Bearer scrape"
+        assert "pymanager_active 1" in (await client.get("/metrics")).text
+
+
+async def test_aggregate_quota_across_deletion_and_midnight(svc):
+    svc.accounts.plans["free"] = replace(svc.accounts.plans["free"], slots=2)
+    a, b = [await svc.create(1, dict(SPEC, name=name)) for name in ("one", "two")]
+    for app in (a, b):
+        await svc.action(1, app["id"], "start")
+    svc.now += 3600
+    await svc.action(1, a["id"], "delete")
+    assert not (svc.engine.root / a["id"]).exists()
+    assert svc.cabinet(1)["account"]["remaining_seconds"] == 3600
+    svc.now += 3600
+    await svc.reconcile()
+    assert not svc.engine.active
+    with pytest.raises(Problem, match="exhausted"):
+        await svc.action(1, b["id"], "start")
+    svc.now = (svc.now // DAY + 1) * DAY
+    await svc.action(1, b["id"], "start")
+    assert svc.cabinet(1)["account"]["remaining_seconds"] == 10800
+
+
+async def test_limits_concurrent_create_and_restart(svc):
+    results = await asyncio.gather(*(svc.create(1, dict(SPEC, name=f"a{i}")) for i in range(2)),
+                                   return_exceptions=True)
+    assert sum(isinstance(r, Problem) for r in results) == 1
+    key = results[0]["id"]
+    await svc.action(1, key, "start")
+    svc.now += 10
+    await svc.action(1, key, "restart")
+    svc.engine.active.clear()
+    svc.now += 15
+    await svc.reconcile()
+    assert svc.accounts.app(1, key)["state"] == "exited"
+    assert svc.cabinet(1)["account"]["free_used_seconds"] == 25
+    await svc.reconcile()
+    assert svc.cabinet(1)["account"]["free_used_seconds"] == 25
+
+
+async def test_rollback_and_cleanup_retry(svc):
+    key = (await svc.create(1, SPEC))["id"]
+    launch = svc.engine.launch
+    svc.engine.launch = AsyncMock(side_effect=Problem("boom"))
+    with pytest.raises(Problem, match="boom"):
+        await svc.action(1, key, "start")
+    assert svc.accounts.app(1, key)["state"] == "failed"
+    svc.engine.launch = launch
+    await svc.action(1, key, "start")
+    remove = svc.engine.remove
+    svc.engine.remove = AsyncMock(side_effect=Problem("offline"))
+    with pytest.raises(Problem):
+        await svc.action(1, key, "stop")
+    assert svc.accounts.app(1, key)["started"] is not None
+    svc.engine.remove = remove
+    await svc.reconcile()
+    assert not svc.engine.active
+
+
+async def test_payments_and_expiry(svc):
+    db = svc.accounts
+    payload = db.invoice(1, "pro", svc.now)
+    for uid, currency, amount in [(2, "XTR", 250), (1, "USD", 250), (1, "XTR", 1)]:
+        with pytest.raises(Problem):
+            db.payment(uid, payload, currency, amount, svc.now)
+    with pytest.raises(Problem):
+        db.payment(1, payload, "XTR", 250, svc.now, "early")
+    assert db.payment(1, payload, "XTR", 250, svc.now)
+    assert db.tier(1, svc.now) == "free"
+    assert db.payment(1, payload, "XTR", 250, svc.now, "charge")
+    assert not db.payment(1, payload, "XTR", 250, svc.now, "charge")
+    assert db.user(1)["expires"] == svc.now + 30 * DAY
+    second = db.invoice(1, "pro", svc.now)
+    db.payment(1, second, "XTR", 250, svc.now)
+    with pytest.raises(Problem):
+        db.payment(1, second, "XTR", 250, svc.now, "charge")
+    db.payment(1, second, "XTR", 250, svc.now, "other")
+    assert db.user(1)["expires"] == svc.now + 60 * DAY
+    for uid in (1, 3):
+        key = (await svc.create(uid, SPEC))["id"]
+        await svc.action(uid, key, "start")
+    svc.now += 60 * DAY
+    await svc.reconcile()
+    assert svc.engine.active == {key}
+    assert db.tier(1, svc.now) == "free"
+
+
+@pytest.mark.parametrize("bad", [
+    {"files": {"main.py": "", "../bad": ""}}, {"files": {"main.py": "", "/bad": ""}},
+    {"files": {"main.py": "", "a\\b": ""}}, {"files": {"main.py": "", "a": "", "a/b": ""}},
+    {"files": {"main.py": "x" * 524289}}, {"port": True}, {"port": "8080\n}"}, {"privileged": True},
+    {"env": {"X=1": ""}}, {"kind": "docker", "image": "random", "files": {}},
+])
+def test_untrusted_options_rejected(bad):
+    with pytest.raises(Problem):
+        validate(dict(SPEC, **bad), {})
+
+
+def test_zip_never_extracts_paths():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("package.json", "{}")
+        z.writestr("../escape", "bad")
+    with pytest.raises(Problem):
+        validate(dict(kind="npm", name="demo", files=unpack(buf.getvalue())), {})
+
+
+async def test_docker_requests_and_caddy(svc):
+    engine = Engine(svc.engine.root, Fake.images, False, "runc")
+    await engine.client.aclose()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if "/images/" in request.url.path:
+            return httpx.Response(200, json={"Config": {}, "Id": "sha256:demo"})
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://test/") as client:
+        engine.client = client
+        svc.engine = engine
+        key = (await svc.create(1, dict(SPEC, port=8081)))["id"]
+        await svc.action(1, key, "start")
+        cfg = json.loads(requests[-2].content)
+        host = cfg["HostConfig"]
+        assert host["ReadonlyRootfs"] and host["CapDrop"] == ["ALL"] and host["PidsLimit"] == 96
+        assert host["Memory"] == 256 << 20 and host["NanoCpus"] == 250000000
+        assert host["Mounts"][0]["ReadOnly"] and cfg["User"] == "10001:10001"
+        assert "PortBindings" not in host and json.loads(requests[-3].content)["Internal"]
+        assert f"{key}.apps.example.org" in svc.routes()
+        assert f"{network(1)[2]}:8081" in svc.routes()
+        await svc.action(1, key, "stop")
+        assert key not in svc.routes()
+
+
+async def test_private_cabinet_and_invoice(svc):
+    cabinet = Cabinet(svc, "@support", "https://example.org/terms")
+    assert application("123456:TEST", cabinet).handlers
+    msg = SimpleNamespace(reply_text=AsyncMock(), text="/menu", document=None, successful_payment=None)
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=msg,
+                             effective_chat=SimpleNamespace(type="group", id=-1),
+                             pre_checkout_query=None, callback_query=None, edited_message=None)
+    context = SimpleNamespace(bot=AsyncMock())
+    await cabinet.handle(update, context)
+    msg.reply_text.assert_not_awaited()
+    update.effective_chat = SimpleNamespace(type="private", id=1)
+    await cabinet.handle(update, context)
+    assert "Free" in msg.reply_text.await_args.args[0]
+    msg.text = "/buy pro"
+    await cabinet.handle(update, context)
+    context.bot.send_invoice.assert_not_awaited()
+    update.callback_query = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock(),
+                                           data="agree pro " + cabinet.version)
+    await cabinet.handle(update, context)
+    update.callback_query = None
+    quote = context.bot.send_invoice.await_args.kwargs
+    assert quote["currency"] == "XTR" and quote["prices"][0].amount == 250
+    pay = SimpleNamespace(invoice_payload=quote["payload"], total_amount=250, currency="XTR",
+                          answer=AsyncMock(), telegram_payment_charge_id="success")
+    update.pre_checkout_query = pay
+    await cabinet.handle(update, context)
+    pay.answer.assert_awaited_once_with(ok=True)
+    update.pre_checkout_query = None
+    msg.successful_payment = pay
+    await cabinet.handle(update, context)
+    assert svc.accounts.tier(1, svc.now) == "pro"
+
+
+async def test_replacement_rollback_and_stable_url(svc):
+    svc.accounts.plans["free"] = replace(svc.accounts.plans["free"], slots=2)
+    spec = dict(SPEC, port=8000)
+    original = await svc.create(1, spec)
+    key = original["id"]
+    await svc.create(1, dict(SPEC, name="other"))
+    source = svc.engine.root / key
+    with pytest.raises(Problem, match="not found"):
+        await svc.create(2, spec, replace=key)
+    with pytest.raises(Problem, match="Name"):
+        await svc.create(1, dict(spec, name="other"), replace=key)
+    assert next(source.glob("*/main.py")).read_text() == "print(1)"
+    await svc.action(1, key, "start")
+    with pytest.raises(Problem, match="Stop"):
+        await svc.create(1, spec, replace=key)
+    await svc.action(1, key, "stop")
+    changed = await svc.create(1, dict(spec, files={"main.py": "print(2)"}), replace=key)
+    assert original["url"] == changed["url"]
+    assert [p.read_text() for p in source.glob("*/main.py")] == ["print(2)"]
+
+
+async def test_watchdog_recovers_after_control_restart(svc):
+    key = (await svc.create(1, SPEC))["id"]
+    await svc.action(1, key, "start")
+    svc.accounts.db.close()
+    accounts = Accounts(svc.engine.root, set(), (250, 650))
+    try:
+        restored = Service(accounts, svc.engine, clock=lambda: svc.now + 10801)
+        await restored.reconcile()
+        assert not svc.engine.active
+        assert accounts.app(1, key)["state"] == "quota"
+    finally:
+        accounts.db.close()
+
+
+async def test_stats_sampling_and_catalog(svc):
+    key = (await svc.create(1, dict(name="demo", kind="docker", image="demo")))["id"]
+    await svc.action(1, key, "start")
+    task = asyncio.create_task(svc.monitor())
+    try:
+        async with asyncio.timeout(2):
+            while not svc.samples:
+                await asyncio.sleep(0.01)
+        assert f'pymanager_app_pids{{app="{key}"}} 1' in svc.metrics()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_pilot_removal_revokes_api_and_stops_app(svc):
+    key = (await svc.create(1, SPEC))["id"]
+    await svc.action(1, key, "start")
+    token = svc.accounts.rotate(1)
+    svc.accounts.pilot = {2}
+    assert svc.accounts.allowed(3)
+    with pytest.raises(Problem, match="Invalid bearer"):
+        svc.accounts.authenticate("Bearer " + token)
+    await svc.reconcile()
+    assert svc.accounts.app(1, key)["state"] == "suspended"
+    assert not svc.engine.active
+
+
+async def test_capacity_releases_on_stop(svc):
+    svc.capacity = 1
+    one = (await svc.create(1, SPEC))["id"]
+    two = (await svc.create(2, SPEC))["id"]
+    await svc.action(1, one, "start")
+    with pytest.raises(Problem, match="capacity"):
+        await svc.action(2, two, "start")
+    await svc.action(1, one, "stop")
+    await svc.action(2, two, "start")
+    assert svc.engine.active == {two}
+
+
+async def test_billing_requires_configured_terms(svc):
+    cabinet = Cabinet(svc, "@support")
+    msg = SimpleNamespace(reply_text=AsyncMock(), text="/buy pro", document=None, successful_payment=None)
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=msg,
+                             effective_chat=SimpleNamespace(type="private", id=1),
+                             pre_checkout_query=None, callback_query=None, edited_message=None)
+    context = SimpleNamespace(bot=AsyncMock())
+    await cabinet.handle(update, context)
+    context.bot.send_invoice.assert_not_awaited()
+    assert svc.db.execute("SELECT count(*) FROM invoices").fetchone()[0] == 0
+
+
+async def test_web_assets_and_session_lifecycle(svc):
+    db = svc.accounts
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=API(svc, "")),
+                                base_url="http://test") as client:
+        for path in ("/", "/app.css", "/app.js"):
+            result = await client.get(path)
+            assert result.status_code == 200 and result.content
+            assert "frame-ancestors 'none'" in result.headers["content-security-policy"]
+        assert (await client.get("/v1/dashboard")).status_code == 401
+        assert (await client.get("/service.sqlite")).status_code == 401
+        ticket = db.ticket(1, svc.now)
+        token = (await client.post("/v1/session", json={"ticket": ticket})).json()["token"]
+        assert (await client.post("/v1/session", json={"ticket": ticket})).status_code == 401
+        client.headers["Authorization"] = "Bearer " + token
+        assert (await client.get("/v1/dashboard")).json()["account"]["slots"] == 1
+        assert (await client.delete("/v1/session")).status_code == 200
+        assert (await client.get("/v1/dashboard")).status_code == 401
+        with pytest.raises(Problem):
+            db.exchange(db.ticket(1, svc.now), svc.now + 121)
+        header = "Bearer " + db.exchange(db.ticket(1, svc.now), svc.now)
+        with pytest.raises(Problem):
+            db.authenticate(header, svc.now + 8 * 3600)
+        db.rotate(1, revoke=True)
+        with pytest.raises(Problem):
+            db.authenticate(header, svc.now)
+
+
+async def test_dashboard_history_scoped_and_operator_separate(svc):
+    first, other = [(await svc.create(uid, SPEC))["id"] for uid in (1, 3)]
+    svc.history.append((svc.now - 8000, {first: {"cpu_cores": 7}}))
+    svc.history.append((svc.now, {first: {"cpu_cores": 0.1}, other: {"cpu_cores": 0.3}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=API(svc, "secret", {2})),
+                                base_url="http://test") as client:
+        client.headers["Authorization"] = "Bearer " + svc.accounts.rotate(3)
+        response = await client.get("/v1/dashboard")
+        assert first not in response.text and response.json()["history"] == [[svc.now, {other: {"cpu_cores": 0.3}}]]
+        assert (await client.get("/v1/worker")).status_code == 403
+        client.headers["Authorization"] = "Bearer " + svc.accounts.rotate(2)
+        worker = await client.get("/v1/worker")
+        assert worker.json()["history"][0][3] == pytest.approx(0.4)
+        assert all(v not in worker.text for v in ("secret", first, other))
+        assert not (await client.get("/v1/dashboard")).json()["apps"]
+
+
+async def test_patch_preserves_source_and_unmodified_secrets(svc):
+    key = (await svc.create(1, dict(SPEC, env={"KEEP": "sentinel", "REMOVE": "gone"})))["id"]
+    path = "/v1/apps/" + key
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=API(svc, "")),
+                                base_url="http://test") as client:
+        client.headers["Authorization"] = "Bearer " + svc.accounts.rotate(2)
+        assert (await client.patch(path, json={"port": 8000})).status_code == 404
+        client.headers["Authorization"] = "Bearer " + svc.accounts.rotate(1)
+        for bad in [{"files": {}}, {"port": "88"}, {"env": {"PORT": "bad"}}, {"env": []}]:
+            assert (await client.patch(path, json=bad)).status_code == 400
+        result = await client.patch(path, json={"env": {"REMOVE": None, "A": "new"}, "port": 8080})
+        assert "sentinel" not in result.text and result.json()["env_keys"] == ["A", "KEEP"]
+        assert json.loads(svc.accounts.app(1, key)["spec"])["env"]["KEEP"] == "sentinel"
+        assert next((svc.engine.root / key).glob("*/main.py")).read_text() == "print(1)"
+        await svc.action(1, key, "start")
+        assert (await client.patch(path, json={"port": None})).status_code == 409
+
+
+async def test_existing_free_apps_over_limit_are_stopped_without_deletion(svc):
+    free = svc.accounts.plans["free"]
+    svc.accounts.plans["free"] = replace(free, slots=10)
+    keys = [(await svc.create(1, dict(SPEC, name=n)))["id"] for n in ("old", "new")]
+    for key in keys:
+        await svc.action(1, key, "start")
+    svc.accounts.plans["free"] = free
+    await svc.reconcile()
+    assert svc.engine.active == {keys[0]}
+    assert svc.accounts.app(1, keys[1])["state"] == "plan_changed"
+    assert (svc.engine.root / keys[1]).exists()
+    with pytest.raises(Problem, match="slots"):
+        await svc.action(1, keys[1], "start")
