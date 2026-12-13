@@ -32,6 +32,23 @@ jobs:
       - name: Run unit tests
         run: pytest -v
 
+  # The SaaS worker is deployed separately, so its checks must not block the
+  # legacy bot deployment below.
+  saas-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
       - name: Validate SaaS image and run disposable containers
         env:
           BOT_TOKEN: test-only
@@ -91,6 +108,10 @@ jobs:
           name: ${{ secrets.STACK_NAME }}
           file: docker-compose.yml
           type: file
+          # Optional: pin the Portainer environment ID. Empty = first environment.
+          endpoint: ${{ secrets.PORTAINER_ENDPOINT_ID }}
           pull: true
           prune: false
-          standalone: false
+          # docker-compose.yml is a plain Compose stack (container_name,
+          # depends_on conditions), not a Swarm stack.
+          standalone: true
