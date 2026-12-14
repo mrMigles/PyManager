@@ -40,17 +40,32 @@ def env_preview(name: str, value: str | None) -> str | None:
     return value[:2] + "•" * 6 + f" ({len(value)} chars)" if len(value) > 4 else "•" * 6
 
 
-def pick_entry(directory: Path, previous: str | None = None) -> str:
-    """main.py, else the previous entry if present, else the only top-level .py file."""
+class EntryChoice(Problem):
+    """Several top-level scripts could be the entry file; the caller asks which one."""
+
+    def __init__(self, choices: list[str]):
+        super().__init__("Which file starts the app? " + (", ".join(choices[:8]) if choices
+                                                          else "No .py file found at the top level."))
+        self.choices = choices
+
+
+NOT_ENTRY = re.compile(r"(test_.*|.*_test|conftest|setup|__init__)\.py")
+
+
+def pick_entry(directory: Path, previous: str | None = None, hint: str = "") -> str:
+    """main.py, the previous entry, <folder or app name>.py, else the only non-test script."""
     if (directory / "main.py").is_file():
         return "main.py"
-    if previous and (directory / previous).is_file():
+    if previous and previous != "main.py" and (directory / previous).is_file():
         return previous
     scripts = sorted(p.name for p in directory.glob("*.py") if p.is_file())
-    if len(scripts) == 1:
-        return scripts[0]
-    raise Problem("No main.py in the source. Name the entry file, for example bot.py"
-                  + (f" (found: {', '.join(scripts[:6])})" if scripts else ""))
+    named = [s for s in scripts if hint and s[:-3].replace("_", "-").lower() == hint.replace("_", "-").lower()]
+    if named:
+        return named[0]
+    candidates = [s for s in scripts if not NOT_ENTRY.fullmatch(s)]
+    if len(candidates) == 1:
+        return candidates[0]
+    raise EntryChoice(candidates or scripts)
 
 
 class Service:
@@ -114,6 +129,9 @@ class Service:
     def _stage(self, directory: Path, spec: dict, archive: bytes | None) -> None:
         if archive is not None:
             extract_github(archive, spec["git"]["path"], directory)
+            if spec["kind"] == "python" and "entry" not in spec:
+                path = spec["git"]["path"]
+                spec["entry"] = pick_entry(directory, None, path.rsplit("/", 1)[-1] if path else spec["name"])
             check_staged(directory, spec)
         else:
             self.stage_source(directory, spec.get("files"))
@@ -157,7 +175,10 @@ class Service:
             data["_revision"] = secrets.token_hex(12)
             directory = self.engine.root / key / data["_revision"]
             try:
-                await asyncio.to_thread(self._stage, directory, data | {"files": spec.get("files")}, archive)
+                if archive is not None:
+                    await asyncio.to_thread(self._stage, directory, data, archive)
+                else:
+                    await asyncio.to_thread(self._stage, directory, data | {"files": spec.get("files")}, archive)
                 if old is not None and old["state"] == "exited":
                     await self.engine.remove(key)
                 with self.db:
@@ -274,7 +295,8 @@ class Service:
                     else:
                         self.stage_source(directory, files)
                     if new["kind"] == "python" and "entry" not in new:
-                        new["entry"] = pick_entry(directory, spec.get("entry"))
+                        hint = git["path"].rstrip("/").rsplit("/", 1)[-1] if git and git["path"] else spec["name"]
+                        new["entry"] = pick_entry(directory, spec.get("entry"), hint)
                     check_staged(directory, new)
 
             try:
