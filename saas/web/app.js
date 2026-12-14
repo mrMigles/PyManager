@@ -196,7 +196,7 @@ function logSection(){
 function details(app){
   const a=data.account, [,cpu,ram,pids]=app.started?recent([app]):[];
   const stopped=!app.started&&app.state!=="stopping";
-  const controls=`<div class="bar">${lifecycle(app)}${stopped?button("settings","Settings",app.id)+button("edit","Replace",app.id):""}${app.git?button("sync","Sync from Git",app.id):""}${button("delete","Delete",app.id,"danger")}</div>`;
+  const controls=`<div class="bar">${lifecycle(app)}${app.kind!=="docker"?button("edit","Update source",app.id):""}${stopped?button("settings","Settings",app.id):""}${app.git?button("sync","Sync from Git",app.id):""}${button("delete","Delete",app.id,"danger")}</div>`;
   const git=app.git?`<small>Git · ${esc(app.git.url)}${app.git.branch?" @ "+esc(app.git.branch):""}${app.git.path?" /"+esc(app.git.path):""}</small>`:"";
   const history=versions.length?`<section class="card"><div class="split"><h2>Versions</h2><small>Switching keeps files the app wrote in /app</small></div>
     <div class="scroll"><table><tbody>${versions.map(v=>`<tr><td>${date(v.created)}</td><td>${esc(v.note||"")}</td><td><small>${esc(v.revision.slice(0,8))}</small></td>
@@ -329,7 +329,9 @@ function runtime(){
   $("catalog").hidden=kind!=="docker"; $("originBox").hidden=kind==="docker";
   $("sources").hidden=kind==="docker"||git; $("gitBox").hidden=kind==="docker"||!git;
   $("entryBox").hidden=kind!=="python"||!git;
-  $("sourceLabel").textContent=kind==="npm"?"package.json":"main.py";
+  const current=editing&&!settings?data.apps.find(a=>a.id===editing):null;
+  $("sourceLabel").textContent=kind==="npm"?"package.json":(current?.kind==="python"&&current.entry)||"main.py";
+  $("keepBox").hidden=!current||git;
   $("source").value=kind==="npm"?'{"name":"demo","version":"1.0.0","scripts":{"start":"node index.js"}}':'print("Hello from PyManager")';
   files=Object.create(null); $("manifest").textContent="";
   $("files").value=$("folder").value="";
@@ -347,13 +349,20 @@ function editor(app,patch=false){
   $("pg").checked=!!app?.postgres; $("origin").value=app?.git?"git":"files";
   $("gitUrl").value=app?.git?app.git.url+(app.git.branch?"/tree/"+app.git.branch+(app.git.path?"/"+app.git.path:""):""):"";
   $("entry").value=app?.entry&&app.entry!=="main.py"?app.entry:"";
-  $("save").textContent=editing?"Replace stopped application":"Create application";
-  $("notice").textContent=(editing?"Full replacement. Supply all source files and environment values again. Existing keys: "+(app.env_keys.join(", ")||"none")+". ":"")+
+  $("save").textContent=editing?"Save new version":"Create application";
+  $("notice").textContent=(editing?"Saved as a new version (see Versions). Name, environment, database, port and /app data are kept"+(app.started?"; the running app restarts. ":". "):"")+
     (data.public?"A port makes this app public. ":"Public URLs are disabled. ")+(data.egress?"":"Offline runtime. Dependencies cannot be downloaded.");
   runtime();
-  if(editing)$("source").value="";
+  if(editing){
+    $("editorTitle").textContent="Update source · "+app.name;
+    $("source").value="";
+  }
+  for(const o of $("kind").options)o.disabled=!!editing&&!settings&&o.value==="docker";
+  $("name").disabled=!!editing&&!settings;
   $("kind").parentElement.hidden=settings;
-  $("envBox").hidden=false;
+  $("envBox").hidden=!!editing&&!settings;
+  $("pgBox").hidden=$("portBox").hidden=!!editing&&!settings;
+  $("keepBox").hidden=!editing||settings||$("origin").value==="git";
   if(settings){
     $("editorTitle").textContent="Application settings";
     $("catalog").hidden=$("sources").hidden=$("originBox").hidden=$("entryBox").hidden=true;
@@ -420,14 +429,26 @@ $("project").onsubmit=async event=>{
       spec.git={url:$("gitUrl").value.trim()};
       if(spec.kind==="python"&&$("entry").value.trim())spec.entry=$("entry").value.trim();
     }else{
-      if(!$("source").value.trim())throw Error("Provide the project entry file.");
-      spec.files={...files,[$("sourceLabel").textContent]:$("source").value};
-      if(spec.kind==="npm")JSON.parse(spec.files["package.json"]);
+      const updating=editing&&!settings;
+      if(!$("source").value.trim()&&!updating)throw Error("Provide the project entry file.");
+      spec.files={...files,...($("source").value.trim()?{[$("sourceLabel").textContent]:$("source").value}:{})};
+      if(spec.kind==="npm"&&"package.json" in spec.files)JSON.parse(spec.files["package.json"]);
     }
-    if(editing && !settings && !confirm("Replace all source and variables for this app?"))return;
-    const saved=await api(editing?"apps/"+editing:"apps",settings?"PATCH":editing?"PUT":"POST",spec);
+    let saved;
+    if(editing && !settings){
+      const keep=!$("keepBox").hidden&&$("keep").checked, body={kind:spec.kind};
+      if(spec.git){body.git=spec.git;if(spec.entry)body.entry=spec.entry}
+      else{
+        body.files=keep?{...files,...($("source").value.trim()?{[$("sourceLabel").textContent]:$("source").value}:{})}:spec.files;
+        if(!Object.keys(body.files).length)throw Error("Provide code or files.");
+        body.overlay=keep;
+        if(spec.kind==="python"&&$("sourceLabel").textContent in body.files)body.entry=$("sourceLabel").textContent;
+      }
+      if(!keep&&!body.git&&!confirm("Replace all files of this app? The current version stays in Versions."))return;
+      saved=await api("apps/"+editing+"/source","PUT",body);
+    }else saved=await api(editing?"apps/"+editing:"apps",settings?"PATCH":"POST",spec);
     $("editor").close();selected=saved.id;page="Applications";logs=logState="";follow=true;envVars=null;
-    await refresh();toast(settings?"Settings saved.":"Saved. Start the application when ready.");
+    await refresh();toast(settings?"Settings saved.":editing?"New version saved"+(saved.started?" · restarting":""):"Saved. Start the application when ready.");
   }catch(e){$("validation").textContent=e.message}
   finally{$("save").disabled=false}
 };

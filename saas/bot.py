@@ -1,6 +1,7 @@
 """Private Telegram cabinet and Stars checkout."""
 import asyncio
 import hashlib
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -15,12 +16,31 @@ from .service import Service
 
 
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+GITHUB = re.compile(r"https://github\.com/\S+")
 LOG_TEXT = 3500
 
 
 def keyboard(*rows) -> InlineKeyboardMarkup:
     """Convert rows of (title, action) pairs into callback buttons."""
     return InlineKeyboardMarkup([[Button(title, callback_data=data) for title, data in row] for row in rows])
+
+
+def app_name(stem: str) -> str:
+    """Turn a file name such as Deadcheck_Bot into an app name such as deadcheck-bot."""
+    name = re.sub(r"[^a-z0-9-]+", "-", stem.lower()).strip("-")[:32].strip("-")
+    return name if name[:1].isalpha() else ("app-" + name)[:32].strip("-")
+
+
+def project(files: dict[str, str]) -> tuple[str, str | None]:
+    """Guess runtime and entry of an uploaded archive: main.py, one .py at the root, or npm."""
+    if "main.py" in files:
+        return "python", "main.py"
+    scripts = [name for name in files if name.endswith(".py") and "/" not in name]
+    if "package.json" in files and not scripts:
+        return "npm", None
+    if len(scripts) == 1:
+        return "python", scripts[0]
+    raise Problem("Add main.py, a single .py file at the root, or package.json to the archive")
 
 
 def shown(var: dict) -> str:
@@ -42,6 +62,8 @@ class Cabinet:
         self.version = hashlib.sha256(terms.encode()).hexdigest()[:16]
         # Telegram user ID -> (app ID, variable or None for NAME=value input).
         self.pending: dict[int, tuple[str, str | None]] = {}
+        # Telegram user ID -> ("source" | "pip", app ID) waiting for a file, link, code or packages.
+        self.awaiting: dict[int, tuple[str, str]] = {}
 
     def dashboard_url(self) -> str:
         """Public console address: DASHBOARD_URL, else the API hostname."""
@@ -96,7 +118,11 @@ class Cabinet:
             if not cb and msg.text and not msg.text.startswith("/") and uid in self.pending:
                 await self._env_input(uid, msg.text, msg.reply_text)
                 return
+            if not cb and msg.text and not msg.text.startswith("/") and uid in self.awaiting:
+                await self._awaited_text(uid, msg.text, msg.reply_text)
+                return
             self.pending.pop(uid, None)
+            self.awaiting.pop(uid, None)
             parts = (cb.data if cb else msg.text or "/help").split()
             command, *args = parts or ["/help"]
             command = command.split("@")[0].lstrip("/")
@@ -125,6 +151,27 @@ class Cabinet:
                 self.pending[uid] = (args[0], None)
                 await reply(f"Send NAME=value for {app['name']}, one per line. "
                             "NAME=- removes a variable. /cancel to stop.")
+            elif command == "source" and len(args) == 1:
+                app = self.service.view(self.accounts.app(uid, args[0]))
+                if app["kind"] == "docker":
+                    raise Problem("Docker apps have no source.")
+                self.awaiting[uid] = ("source", args[0])
+                await reply(f"🔀 New source for {app['name']}. Send one of:\n"
+                            "• a .py file — replaces the entry file, other files and requirements.txt stay\n"
+                            "• Python code as a message — same as a .py file\n"
+                            "• a .zip project — replaces all files\n"
+                            "• a GitHub link, optionally followed by the entry file, "
+                            "e.g. https://github.com/owner/repo/tree/main/bots bot.py\n"
+                            "Environment, database and /app data are kept, the old version stays in Versions"
+                            + (", and the app restarts." if app["started"] else ".") + " /cancel to stop.")
+            elif command == "pip" and len(args) == 1:
+                app = self.service.view(self.accounts.app(uid, args[0]))
+                if app["kind"] != "python":
+                    raise Problem("Pip packages apply to Python apps.")
+                self.awaiting[uid] = ("pip", args[0])
+                await reply(f"📦 Send packages for {app['name']}, e.g. python-telegram-bot==21.6 yt-dlp[default]. "
+                            "They are saved to requirements.txt and installed when the app starts"
+                            + (" (it restarts now)." if app["started"] else ".") + " /cancel to stop.")
             elif command in ("logs", "logsr", "logsd") and len(args) == 1:
                 await self._logs(uid, args[0], command, reply, cb, context)
             elif command == "paysupport":
@@ -220,6 +267,8 @@ class Cabinet:
             else:
                 await render("Send a .py file or UTF-8 .zip with main.py or package.json. "
                              "Caption: app-name [port]. Max 512 KiB.\n"
+                             "A file named like an existing app (or with its name as caption) updates it; "
+                             "🔀 Source in an app also takes code or a GitHub link.\n"
                              "/git name https://github.com/owner/repo [entry.py | npm] [port]\n"
                              "Add /tree/branch/folder to the URL for a branch or subfolder.\n"
                              "/docker name image-alias [port]\nImages: "
@@ -243,9 +292,9 @@ class Cabinet:
         rows = [[(f"{a['name']} · {a['state']}", "show " + a["id"])] for a in data["apps"]]
         await reply(text, reply_markup=keyboard(*rows, [("Add app / API", "help"), ("Plans", "plans")], [("Web dashboard", "web")]))
 
-    async def _detail(self, app, reply):
+    async def _detail(self, app, reply, note: str = ""):
         key = app["id"]
-        text = f"{app['name']} • {app['kind']} • {app['state']}\n{key}"
+        text = (note + "\n\n" if note else "") + f"{app['name']} • {app['kind']} • {app['state']}\n{key}"
         if app["url"]:
             text += "\n" + app["url"]
         git = app["git"]
@@ -253,14 +302,17 @@ class Cabinet:
             text += (f"\nGit: {git['url']}" + (f" @ {git['branch']}" if git["branch"] else "")
                      + (f" /{git['path']}" if git["path"] else ""))
         text += "\nPostgreSQL: " + ("on" if app["postgres"] else "off")
-        extra = [("Versions", "versions " + key), ("DB off" if app["postgres"] else "DB on", "pg " + key)]
+        extra = [("⏪ Versions", "versions " + key), ("🗄 DB off" if app["postgres"] else "🗄 DB on", "pg " + key)]
+        source = [] if app["kind"] == "docker" else [("🔀 Source", "source " + key)]
+        if app["kind"] == "python":
+            source.append(("📦 Pip", "pip " + key))
         if git:
-            extra.insert(0, ("Sync from Git", "sync " + key))
+            extra.insert(0, ("🔄 Sync", "sync " + key))
         if app["env_keys"]:
             text += "\nEnv: " + ", ".join(app["env_keys"])
         await reply(text, reply_markup=keyboard(
             [("▶ Start", "startapp " + key), ("■ Stop", "stop " + key), ("↻ Restart", "restart " + key)],
-            [("📜 Logs", "logs " + key), ("🧪 Env", "env " + key), ("📊 Stats", "stats " + key)], extra,
+            [("📜 Logs", "logs " + key), ("🧪 Env", "env " + key), ("📊 Stats", "stats " + key)], source, extra,
             [("My apps", "menu"), ("Delete", "remove " + key)]))
 
     async def _env_menu(self, uid, key, reply, note: str = ""):
@@ -322,23 +374,77 @@ class Cabinet:
         await self._detail(await self.service.create(uid, spec), reply)
 
     async def _upload(self, uid, msg, context):
+        """A file for an app chosen with Source, or named like an existing app, updates it."""
         doc = msg.document
+        target = self.awaiting.pop(uid, (None, None))
         if not doc.file_size or doc.file_size > MAX_SOURCE or not doc.file_name:
             raise Problem("Expected a project up to 512 KiB")
-        name, *ports = (msg.caption or doc.file_name.rsplit(".", 1)[0]).split() or [""]
+        lower = doc.file_name.lower()
+        if not lower.endswith((".py", ".zip")):
+            if target[0] == "source":
+                self.awaiting[uid] = target
+            raise Problem("Use a .py or .zip file")
+        name, *ports = (msg.caption or "").split() or [app_name(doc.file_name.rsplit(".", 1)[0])]
+        key = target[1] if target[0] == "source" else next(
+            (a["id"] for a in self.accounts.apps(uid) if a["name"] == name), None)
         file = await context.bot.get_file(doc.file_id)
         raw = bytes(await file.download_as_bytearray())
-        if doc.file_name.endswith(".zip"):
+        if lower.endswith(".zip"):
             files = await asyncio.to_thread(unpack, raw)
-        elif doc.file_name.endswith(".py"):
+            kind, entry = project(files)
+        else:
             try:
-                files = {"main.py": raw.decode()}
+                code = raw.decode()
             except UnicodeError as exc:
                 raise Problem("Use UTF-8 source") from exc
+            kind, entry, files = "python", "main.py", {"main.py": code}
+        if key is None:
+            spec = dict(name=name, kind=kind, files=files)
+            if entry and entry != "main.py":
+                spec["entry"] = entry
+            await self._create(uid, msg.reply_text, spec, ports)
+            return
+        await self._replace(uid, key, msg.reply_text, files=files, kind=kind, entry=entry,
+                            script=lower.endswith(".py"))
+
+    async def _replace(self, uid, key, reply, *, files=None, git=None, kind=None, entry=None, script=False):
+        app = self.service.view(self.accounts.app(uid, key))
+        if script and app["kind"] == "python":
+            # One script edits the entry file of the current version, like 1.x Edit.
+            spec = json.loads(self.accounts.app(uid, key)["spec"])
+            files = {spec.get("entry", "main.py"): files["main.py"]}
+            kind, entry, overlay = "python", None, True
         else:
-            raise Problem("Use a .py or .zip file")
-        kind = "python" if "main.py" in files else "npm"
-        await self._create(uid, msg.reply_text, dict(name=name, kind=kind, files=files), ports)
+            overlay = False
+        await reply(f"Updating {app['name']}…" + (" The app restarts." if app["started"] else ""))
+        app = await self.service.update_source(uid, key, files=files, git=git, kind=kind, entry=entry,
+                                               overlay=overlay)
+        await self._detail(app, reply, "✅ New version saved. The previous one is in Versions.")
+
+    async def _awaited_text(self, uid, text, reply):
+        mode, key = self.awaiting.pop(uid)
+        if mode == "pip":
+            packages = [p for p in re.split(r"[\s,]+", text.strip()) if p]
+            app = self.service.view(self.accounts.app(uid, key))
+            await reply("Saving packages…" + (" The app restarts and installs them." if app["started"] else ""))
+            await self._detail(await self.service.add_packages(uid, key, packages), reply,
+                               "✅ Added to requirements.txt: " + " ".join(packages))
+            return
+        link = GITHUB.match(text.strip())
+        if link:
+            rest = text.strip()[link.end():].split()
+            kind = "npm" if rest[:1] == ["npm"] else None
+            entry = rest[0] if rest and rest[0].endswith(".py") else None
+            await reply("Downloading the repository…")
+            await self._replace(uid, key, reply, git={"url": link.group(0)}, kind=kind, entry=entry)
+            return
+        try:
+            compile(text, "main.py", "exec")
+        except (SyntaxError, ValueError) as exc:
+            self.awaiting[uid] = (mode, key)
+            raise Problem(f"That is not valid Python ({exc.__class__.__name__}: {exc}). "
+                          "Send the code, a file or a GitHub link, or /cancel.") from exc
+        await self._replace(uid, key, reply, files={"main.py": text}, kind="python", script=True)
 
 
 def application(token: str, cabinet: Cabinet) -> Application:

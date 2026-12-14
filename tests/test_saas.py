@@ -609,6 +609,15 @@ async def test_bot_git_versions_and_api_routes(svc):
         assert back.json()["revision"] == revisions[0]["revision"]
         other = {"Authorization": "Bearer " + svc.accounts.rotate(2)}
         assert (await client.get(f"/v1/apps/{key}/revisions", headers=other)).status_code == 404
+        put = await client.put(f"/v1/apps/{key}/source", headers=auth,
+                               json={"files": {"main.py": "print(9)"}, "overlay": True})
+        assert put.status_code == 200 and put.json()["git"] is None
+        assert (await client.put(f"/v1/apps/{key}/source", headers=other,
+                                 json={"files": {"main.py": ""}})).status_code == 404
+        assert (await client.put(f"/v1/apps/{key}/source", headers=auth, json={"bogus": 1})).status_code == 400
+        pkgs = await client.post(f"/v1/apps/{key}/packages", headers=auth, json={"packages": ["httpx"]})
+        folder = svc.engine.root / key / pkgs.json()["revision"]
+        assert (folder / "requirements.txt").read_text().split() == ["requests", "httpx"]
 
 
 async def test_bot_env_logs_and_dashboard_button(svc):
@@ -660,3 +669,83 @@ async def test_bot_env_logs_and_dashboard_button(svc):
     url = web.kwargs["reply_markup"].inline_keyboard[0][0].url
     assert url.startswith("https://example.org:8443/#login=")
     assert svc.accounts.exchange(url.split("=", 1)[1], svc.now)
+
+
+async def test_update_source_keeps_settings_and_restarts(svc):
+    files = {"bot.py": "print(1)", "requirements.txt": "requests\n", "data.json": "{}"}
+    key = (await svc.create(1, dict(name="vk", kind="python", entry="bot.py", files=files,
+                                    env={"BOT_TOKEN": "t"})))["id"]
+    await svc.action(1, key, "start")
+    # One script edits the entry file over the current version and restarts the app.
+    app = await svc.update_source(1, key, files={"bot.py": "print(2)"}, overlay=True)
+    folder = svc.engine.root / key / app["revision"]
+    assert (folder / "bot.py").read_text() == "print(2)"
+    assert (folder / "requirements.txt").read_text() == "requests\n" and (folder / "data.json").exists()
+    spec = json.loads(svc.accounts.app(1, key)["spec"])
+    assert spec["env"] == {"BOT_TOKEN": "t"} and spec["entry"] == "bot.py" and app["started"] is not None
+    assert key in svc.engine.active and len(svc.revisions(1, key)) == 2
+    # pip replaces an existing pin and keeps the other lines.
+    app = await svc.add_packages(1, key, ["requests==2.32.3", "yt-dlp[default]"])
+    reqs = (svc.engine.root / key / app["revision"] / "requirements.txt").read_text().split()
+    assert reqs == ["requests==2.32.3", "yt-dlp[default]"]
+    for bad in (["-r /etc/passwd"], ["--index-url=https://x"], ["pkg; rm -rf /"], [], "requests"):
+        with pytest.raises(Problem):
+            await svc.add_packages(1, key, bad)
+    # A whole project replaces all files; a single other script becomes the entry.
+    app = await svc.update_source(1, key, files={"worker.py": "print(3)", "lib/u.py": ""})
+    folder = svc.engine.root / key / app["revision"]
+    assert not (folder / "bot.py").exists() and json.loads(svc.accounts.app(1, key)["spec"])["entry"] == "worker.py"
+    with pytest.raises(Problem, match="No main.py"):
+        await svc.update_source(1, key, files={"a.py": "", "b.py": ""})
+    with pytest.raises(Problem):
+        await svc.update_source(1, key, files={"../x.py": ""}, entry="../x.py")
+    # Switching to Git keeps env; another tenant cannot touch the app.
+    async def fetch(git):
+        return tarball({"main.py": "print('git')"})
+    svc.fetch = fetch
+    app = await svc.update_source(1, key, git={"url": "https://github.com/me/repo"})
+    assert app["git"]["url"] == "https://github.com/me/repo"
+    assert json.loads(svc.accounts.app(1, key)["spec"])["env"] == {"BOT_TOKEN": "t"}
+    with pytest.raises(Problem) as denied:
+        await svc.update_source(2, key, files={"main.py": ""})
+    assert denied.value.status == 404
+
+
+async def test_bot_upload_updates_existing_app_and_source_button(svc):
+    cabinet = Cabinet(svc, "@support")
+    key = (await svc.create(1, dict(name="deadcheck-bot", kind="python", entry="deadcheck_bot.py",
+                                    files={"deadcheck_bot.py": "print(1)", "requirements.txt": "x\n"})))["id"]
+    msg = SimpleNamespace(reply_text=AsyncMock(), text=None, document=None, successful_payment=None, caption=None)
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=msg,
+                             effective_chat=SimpleNamespace(type="private", id=1),
+                             pre_checkout_query=None, callback_query=None, edited_message=None)
+    content = b"print('v2')"
+    bot = SimpleNamespace(bot=AsyncMock())
+    bot.bot.get_file.return_value = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(content)))
+
+    async def send(text=None, document=None):
+        msg.text, msg.document = text, document
+        await cabinet.handle(update, bot)
+        return msg.reply_text.await_args
+
+    # 1.x named scripts after the file; uploading it again updates instead of "Name already in use".
+    doc = SimpleNamespace(file_size=len(content), file_name="deadcheck_bot.py", file_id="f")
+    done = await send(document=doc)
+    assert "New version saved" in done.args[0]
+    spec = json.loads(svc.accounts.app(1, key)["spec"])
+    folder = svc.engine.root / key / spec["_revision"]
+    assert (folder / "deadcheck_bot.py").read_text() == "print('v2')" and (folder / "requirements.txt").exists()
+    assert len(svc.accounts.apps(1)) == 1
+    detail = await send(f"/show {key}")
+    buttons = [b.callback_data for row in detail.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert {"source " + key, "pip " + key} <= set(buttons)
+    await send(f"/source {key}")
+    assert "not valid Python" in (await send("ok thanks")).args[0]
+    await send("print('pasted')")
+    spec = json.loads(svc.accounts.app(1, key)["spec"])
+    assert (svc.engine.root / key / spec["_revision"] / "deadcheck_bot.py").read_text() == "print('pasted')"
+    await send(f"/pip {key}")
+    await send("python-telegram-bot==21.6, httpx")
+    spec = json.loads(svc.accounts.app(1, key)["spec"])
+    assert (svc.engine.root / key / spec["_revision"] / "requirements.txt").read_text().split() == [
+        "x", "python-telegram-bot==21.6", "httpx"]

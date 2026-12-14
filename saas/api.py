@@ -129,6 +129,16 @@ class API:
                 return 200, await service.action(uid, key, "delete")
             case "POST", ["", "v1", "apps", key, ("start" | "stop" | "restart") as action]:
                 return 200, await service.action(uid, key, action)
+            case "PUT", ["", "v1", "apps", key, "source"]:
+                body = await self._body(receive)
+                if not isinstance(body, dict) or body.keys() - {"files", "git", "kind", "entry", "overlay"}:
+                    raise Problem("Expected files or git, optional kind, entry and overlay")
+                return 200, await service.update_source(
+                    uid, key, files=body.get("files"), git=body.get("git"), kind=body.get("kind"),
+                    entry=body.get("entry"), overlay=body.get("overlay") is True)
+            case "POST", ["", "v1", "apps", key, "packages"]:
+                body = await self._body(receive)
+                return 200, await service.add_packages(uid, key, body.get("packages") if isinstance(body, dict) else None)
             case "POST", ["", "v1", "apps", key, "sync"]:
                 return 200, await service.sync(uid, key)
             case "GET", ["", "v1", "apps", key, "revisions"]:
