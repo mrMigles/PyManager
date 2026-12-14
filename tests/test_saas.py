@@ -695,7 +695,7 @@ async def test_update_source_keeps_settings_and_restarts(svc):
     app = await svc.update_source(1, key, files={"worker.py": "print(3)", "lib/u.py": ""})
     folder = svc.engine.root / key / app["revision"]
     assert not (folder / "bot.py").exists() and json.loads(svc.accounts.app(1, key)["spec"])["entry"] == "worker.py"
-    with pytest.raises(Problem, match="No main.py"):
+    with pytest.raises(Problem, match="Which file starts"):
         await svc.update_source(1, key, files={"a.py": "", "b.py": ""})
     with pytest.raises(Problem):
         await svc.update_source(1, key, files={"../x.py": ""}, entry="../x.py")
@@ -749,3 +749,49 @@ async def test_bot_upload_updates_existing_app_and_source_button(svc):
     spec = json.loads(svc.accounts.app(1, key)["spec"])
     assert (svc.engine.root / key / spec["_revision"] / "requirements.txt").read_text().split() == [
         "x", "python-telegram-bot==21.6", "httpx"]
+
+
+async def test_bot_git_source_skips_tests_and_asks_for_entry(svc):
+    repo = {"vkthief/vkthief.py": "print(1)", "vkthief/test_vkthief.py": "", "vkthief/requirements.txt": "x"}
+
+    async def fetch(git):
+        return tarball(repo)
+
+    svc.fetch = fetch
+    key = (await svc.create(1, dict(name="vkthief", kind="python", files={"main.py": "print(0)"})))["id"]
+    cabinet = Cabinet(svc, "@support")
+    msg = SimpleNamespace(reply_text=AsyncMock(), text=None, document=None, successful_payment=None, caption=None)
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=msg,
+                             effective_chat=SimpleNamespace(type="private", id=1),
+                             pre_checkout_query=None, callback_query=None, edited_message=None)
+
+    async def send(text):
+        msg.text = text
+        update.callback_query = None
+        await cabinet.handle(update, SimpleNamespace(bot=AsyncMock()))
+        return msg.reply_text.await_args
+
+    # test_*.py is never the entry, so the only script is chosen without asking.
+    await send(f"/source {key}")
+    done = await send("https://github.com/me/py-apps/tree/main/vkthief")
+    assert "New version saved" in done.args[0]
+    assert json.loads(svc.accounts.app(1, key)["spec"])["entry"] == "vkthief.py"
+    # Two candidates: buttons, and the typed file name finishes the update.
+    repo.update({"other/bot.py": "", "other/worker.py": "", "third/a.py": "", "third/b.py": ""})
+    await send(f"/source {key}")
+    ask = await send("https://github.com/me/py-apps/tree/main/other")
+    assert "Which file starts" in ask.args[0]
+    names = [b.text for row in ask.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert names[:2] == ["bot.py", "worker.py"]
+    assert "Choose one of" in (await send("nope.py")).args[0]
+    await send("worker.py")
+    spec = json.loads(svc.accounts.app(1, key)["spec"])
+    assert spec["entry"] == "worker.py" and spec["git"]["path"] == "other"
+    # A button works as well.
+    await send(f"/source {key}")
+    await send("https://github.com/me/py-apps/tree/main/third")
+    edit = AsyncMock()
+    update.callback_query = SimpleNamespace(answer=AsyncMock(), edit_message_text=edit, data=f"entry {key} 0")
+    msg.text = None
+    await cabinet.handle(update, SimpleNamespace(bot=AsyncMock()))
+    assert json.loads(svc.accounts.app(1, key)["spec"])["entry"] == "a.py"

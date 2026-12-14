@@ -12,7 +12,7 @@ from telegram.ext import Application, TypeHandler
 
 from .accounts import Problem
 from .engine import MAX_SOURCE, unpack
-from .service import Service
+from .service import NOT_ENTRY, EntryChoice, Service
 
 
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -35,7 +35,7 @@ def project(files: dict[str, str]) -> tuple[str, str | None]:
     """Guess runtime and entry of an uploaded archive: main.py, one .py at the root, or npm."""
     if "main.py" in files:
         return "python", "main.py"
-    scripts = [name for name in files if name.endswith(".py") and "/" not in name]
+    scripts = [name for name in files if name.endswith(".py") and "/" not in name and not NOT_ENTRY.fullmatch(name)]
     if "package.json" in files and not scripts:
         return "npm", None
     if len(scripts) == 1:
@@ -64,6 +64,8 @@ class Cabinet:
         self.pending: dict[int, tuple[str, str | None]] = {}
         # Telegram user ID -> ("source" | "pip", app ID) waiting for a file, link, code or packages.
         self.awaiting: dict[int, tuple[str, str]] = {}
+        # Telegram user ID -> (app ID, source kwargs, candidate entry files) after an ambiguous source.
+        self.choosing: dict[int, tuple[str, dict, list[str]]] = {}
 
     def dashboard_url(self) -> str:
         """Public console address: DASHBOARD_URL, else the API hostname."""
@@ -123,6 +125,7 @@ class Cabinet:
                 return
             self.pending.pop(uid, None)
             self.awaiting.pop(uid, None)
+            choosing = self.choosing.pop(uid, None)
             parts = (cb.data if cb else msg.text or "/help").split()
             command, *args = parts or ["/help"]
             command = command.split("@")[0].lstrip("/")
@@ -164,6 +167,11 @@ class Cabinet:
                             "e.g. https://github.com/owner/repo/tree/main/bots bot.py\n"
                             "Environment, database and /app data are kept, the old version stays in Versions"
                             + (", and the app restarts." if app["started"] else ".") + " /cancel to stop.")
+            elif command == "entry" and len(args) == 2 and args[1].isdigit():
+                if not choosing or choosing[0] != args[0] or int(args[1]) >= len(choosing[2]):
+                    raise Problem("This choice expired. Press 🔀 Source and send the source again.")
+                key, source, choices = choosing
+                await self._replace(uid, key, reply, **source, entry=choices[int(args[1])])
             elif command == "pip" and len(args) == 1:
                 app = self.service.view(self.accounts.app(uid, args[0]))
                 if app["kind"] != "python":
@@ -391,7 +399,12 @@ class Cabinet:
         raw = bytes(await file.download_as_bytearray())
         if lower.endswith(".zip"):
             files = await asyncio.to_thread(unpack, raw)
-            kind, entry = project(files)
+            try:
+                kind, entry = project(files)
+            except Problem:
+                if key is None:
+                    raise
+                kind, entry = "python", None  # the update asks which file starts the app
         else:
             try:
                 code = raw.decode()
@@ -416,13 +429,35 @@ class Cabinet:
             kind, entry, overlay = "python", None, True
         else:
             overlay = False
-        await reply(f"Updating {app['name']}…" + (" The app restarts." if app["started"] else ""))
-        app = await self.service.update_source(uid, key, files=files, git=git, kind=kind, entry=entry,
-                                               overlay=overlay)
-        await self._detail(app, reply, "✅ New version saved. The previous one is in Versions.")
+        await reply(f"Updating {app['name']}…")
+        try:
+            app = await self.service.update_source(uid, key, files=files, git=git, kind=kind, entry=entry,
+                                                   overlay=overlay)
+        except EntryChoice as choice:
+            if not choice.choices:
+                raise
+            # Remember the source so the answer (a button or a file name) finishes the update.
+            source = dict(files=files, git=git, kind=kind)
+            self.choosing[uid] = (key, source, choice.choices[:20])
+            self.awaiting[uid] = ("entry", key)
+            await reply("Which file starts the app? Choose it or send its name. The current version keeps running.",
+                        reply_markup=keyboard(*[[(name, f"entry {key} {i}")] for i, name in
+                                                enumerate(choice.choices[:20])], [("Cancel", "show " + key)]))
+            return
+        await self._detail(app, reply, "✅ New version saved" + (" and the app restarted" if app["started"] else "")
+                           + ". The previous one is in Versions.")
 
     async def _awaited_text(self, uid, text, reply):
         mode, key = self.awaiting.pop(uid)
+        if mode == "entry":
+            key, source, choices = self.choosing.get(uid, (key, None, []))
+            name = text.strip().split("/")[-1]
+            if source is None or name not in choices:
+                self.awaiting[uid] = (mode, key)
+                raise Problem("Choose one of: " + ", ".join(choices) + ". Or /cancel.")
+            self.choosing.pop(uid, None)
+            await self._replace(uid, key, reply, **source, entry=name)
+            return
         if mode == "pip":
             packages = [p for p in re.split(r"[\s,]+", text.strip()) if p]
             app = self.service.view(self.accounts.app(uid, key))
