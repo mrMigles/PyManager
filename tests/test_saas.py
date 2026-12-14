@@ -377,17 +377,29 @@ async def test_web_assets_and_session_lifecycle(svc):
         assert (await client.get("/v1/dashboard")).status_code == 401
         assert (await client.get("/service.sqlite")).status_code == 401
         ticket = db.ticket(1, svc.now)
-        token = (await client.post("/v1/session", json={"ticket": ticket})).json()["token"]
+        signed = await client.post("/v1/session", json={"ticket": ticket})
+        cookie = signed.headers["set-cookie"]
+        assert "token" not in signed.json() and "HttpOnly" in cookie and "SameSite=Strict" in cookie
+        assert "Max-Age=2592000" in cookie
+        secret = cookie.split(";")[0].split("=", 1)[1]
         assert (await client.post("/v1/session", json={"ticket": ticket})).status_code == 401
-        client.headers["Authorization"] = "Bearer " + token
-        assert (await client.get("/v1/dashboard")).json()["account"]["slots"] == 1
-        assert (await client.delete("/v1/session")).status_code == 200
-        assert (await client.get("/v1/dashboard")).status_code == 401
+        jar = {"cookie": "pm_session=" + secret}
+        assert (await client.get("/v1/dashboard", headers=jar)).json()["account"]["slots"] == 1
+        # Cookie-authenticated writes need the header a cross-site form cannot send.
+        assert (await client.post("/v1/apps", headers=jar, json=SPEC)).status_code == 403
+        assert (await client.post("/v1/apps", headers=dict(jar, **{"x-pymanager": "1"}),
+                                  json=SPEC)).status_code == 201
+        # Sessions live in SQLite: a restarted controller still knows them.
+        restarted = Accounts(db.root, {3}, (250, 650))
+        assert restarted.authenticate("Bearer " + secret, svc.now + 29 * DAY) == 1
+        with pytest.raises(Problem):
+            restarted.authenticate("Bearer " + secret, svc.now + 30 * DAY)
+        out = await client.delete("/v1/session", headers=dict(jar, **{"x-pymanager": "1"}))
+        assert out.status_code == 200 and "Max-Age=0" in out.headers["set-cookie"]
+        assert (await client.get("/v1/dashboard", headers=jar)).status_code == 401
         with pytest.raises(Problem):
             db.exchange(db.ticket(1, svc.now), svc.now + 121)
         header = "Bearer " + db.exchange(db.ticket(1, svc.now), svc.now)
-        with pytest.raises(Problem):
-            db.authenticate(header, svc.now + 8 * 3600)
         db.rotate(1, revoke=True)
         with pytest.raises(Problem):
             db.authenticate(header, svc.now)

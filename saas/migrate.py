@@ -157,7 +157,14 @@ def _convert(root: Path, sid: str, item: dict, shared: dict, extras: dict,
     local = next((r / "requirements.txt" for r, files in sources if "requirements.txt" in files), None)
     local_reqs = _read(local, 1 << 20) if local else ""
     missing = [p for p in packages if p not in global_reqs.splitlines()]
-    requirements = [s for s in (global_reqs, *missing, local_reqs) if s]
+    # 1.x installed an app's own requirements.txt into its own virtual environment,
+    # so mixing in the shared list only adds conflicting pins (python-telegram-bot
+    # 21.5 vs 21.6) and test-only wheels. Apps without one used the shared list.
+    if local_reqs:
+        requirements = [local_reqs]
+        notes.append("own requirements.txt only; shared 1.x packages are not added")
+    else:
+        requirements = [s for s in (global_reqs, *missing) if s]
     if requirements:
         overlay["requirements.txt"] = "\n".join(requirements)
         notes.append("check pip dependencies and egress")

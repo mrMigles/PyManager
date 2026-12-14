@@ -32,7 +32,10 @@ const path = require("node:path");
         return route.fulfill({path:path.resolve("saas/web",p==="/"?"index.html":p.slice(1)),
           headers:{"content-security-policy":"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'"}});
       }
+      // On load the console probes for a browser session cookie; there is none here.
+      if(!req.headers().authorization)return route.fulfill({status:401,json:{error:"Invalid bearer token"}});
       assert.equal(req.headers().authorization,"Bearer fixture");
+      assert.equal(req.headers()["x-pymanager"],"1");
       let json={};
       if(p==="/v1/dashboard")json=data;
       else if(p==="/v1/worker")json={capacity:10,active:3,failures:0,states:{running:3},users:1,last_ok:now,history:[]};
@@ -59,6 +62,7 @@ const path = require("node:path");
       else if(p.endsWith("/sync")){syncs++;json=apps.at(-1)}
       else if(req.method()==="DELETE"&&p.endsWith("/gitapp"))apps.pop();
       else if(p.endsWith("/logs"))json={logs:"<img src=x onerror=alert(1)> online"};
+      else if(p.endsWith("/env")&&req.method()==="GET")json=[{name:"MODE",set:true,value:"<b>x</b>",secret:false,auto:false}];
       else if(p.endsWith("/start")){apps.at(-1).state="running";apps.at(-1).started=now}
       else if(req.method()==="DELETE"&&p.endsWith("/created"))apps.pop();
       else if(p!=="/v1/session")throw Error(p);
@@ -67,6 +71,7 @@ const path = require("node:path");
     page.setDefaultTimeout(5000);
     const click=name=>page.getByRole("button",{name,exact:true}).first().click();
     await page.goto("http://localhost/");
+    await page.click("summary");
     await page.fill("#token","fixture");
     await click("Sign in");
     await page.waitForSelector(".chart svg");
@@ -93,6 +98,8 @@ const path = require("node:path");
     await click("Start");
     await page.getByText("online",{exact:false}).first().waitFor();
     assert.equal(await page.locator("#log img").count(),0);
+    await page.getByRole("heading",{name:"Environment"}).waitFor();
+    assert.equal(await page.locator("#part-env b").count(),0);
     await click("Delete");
     await page.waitForSelector("#query");
     assert.equal(apps.length,4);
