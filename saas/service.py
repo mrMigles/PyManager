@@ -25,6 +25,9 @@ ENV_PATTERNS = [re.compile(p) for p in (
     r"process\.env\.([A-Za-z_][A-Za-z0-9_]*)",
     r"process\.env\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]")]
 
+PIP_SPEC = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(\[[A-Za-z0-9._,-]{1,100}\])?"
+                      r"(\s*(==|>=|<=|~=|!=|<|>)\s*[A-Za-z0-9.*+!_-]{1,50}"
+                      r"(\s*,\s*(==|>=|<=|~=|!=|<|>)\s*[A-Za-z0-9.*+!_-]{1,50}){0,3})?")
 SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASS|PWD|CREDENTIAL|AUTH", re.I)
 
 log = logging.getLogger(__name__)
@@ -35,6 +38,19 @@ def env_preview(name: str, value: str | None) -> str | None:
     if value is None or not SECRET_NAME.search(name):
         return value
     return value[:2] + "•" * 6 + f" ({len(value)} chars)" if len(value) > 4 else "•" * 6
+
+
+def pick_entry(directory: Path, previous: str | None = None) -> str:
+    """main.py, else the previous entry if present, else the only top-level .py file."""
+    if (directory / "main.py").is_file():
+        return "main.py"
+    if previous and (directory / previous).is_file():
+        return previous
+    scripts = sorted(p.name for p in directory.glob("*.py") if p.is_file())
+    if len(scripts) == 1:
+        return scripts[0]
+    raise Problem("No main.py in the source. Name the entry file, for example bot.py"
+                  + (f" (found: {', '.join(scripts[:6])})" if scripts else ""))
 
 
 class Service:
@@ -202,6 +218,94 @@ class Service:
                 await asyncio.to_thread(shutil.rmtree, directory, True)
                 raise
             return await self._switch(uid, key, spec, directory, "git")
+
+    async def update_source(self, uid: int, key: str, *, files: dict[str, str] | None = None,
+                            git=None, kind: str | None = None, entry: str | None = None,
+                            overlay: bool = False) -> dict:
+        """Stage new code as a revision, keeping name, env, port and database; restart if running.
+
+        overlay=True writes the files over a copy of the current revision (one script edit
+        keeps requirements.txt and data files). Otherwise files or git replace the project."""
+        if (files is None) == (git is None):
+            raise Problem("Send files or a Git repository")
+        current = json.loads(self.accounts.app(uid, key)["spec"])
+        if current["kind"] == "docker":
+            raise Problem("Docker apps have no source; delete and create it again", 409)
+        archive = None
+        if git is not None:
+            git = parse_git(git)
+            archive = await self.fetch(git)
+        async with self.lock:
+            row = self.accounts.app(uid, key)
+            spec = json.loads(row["spec"])
+            if spec["_revision"] != current["_revision"]:
+                raise Problem("The app changed meanwhile, try again", 409)
+            old_dir = self.engine.root / key / spec["_revision"]
+            new = {k: v for k, v in spec.items() if k not in ("git", "entry")}
+            new["_revision"] = secrets.token_hex(12)
+            new["kind"] = kind or spec["kind"]
+            if entry or (overlay and "entry" in spec):
+                new["entry"] = entry or spec["entry"]
+            if new["kind"] != "python":
+                new.pop("entry", None)
+            if git is not None:
+                new["git"] = git
+                validate({k: v for k, v in new.items() if k != "_revision"}, self.engine.images, staged=True)
+            else:
+                # Paths and sizes are checked here; the entry file is checked once staged.
+                validate({k: v for k, v in new.items() if k != "_revision"} | {"files": files},
+                         self.engine.images, staged=True)
+            directory = self.engine.root / key / new["_revision"]
+
+            def stage():
+                if overlay:
+                    if old_dir.is_dir():
+                        shutil.copytree(old_dir, directory, symlinks=True)
+                    else:
+                        directory.mkdir(mode=0o755, parents=True)
+                    for name, text in files.items():
+                        path = directory / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(text, encoding="utf-8")
+                    check_staged(directory, new)
+                else:
+                    if archive is not None:
+                        extract_github(archive, git["path"], directory)
+                    else:
+                        self.stage_source(directory, files)
+                    if new["kind"] == "python" and "entry" not in new:
+                        new["entry"] = pick_entry(directory, spec.get("entry"))
+                    check_staged(directory, new)
+
+            try:
+                await asyncio.to_thread(stage)
+            except Exception:
+                await asyncio.to_thread(shutil.rmtree, directory, True)
+                raise
+            note = "git" if git is not None else ("edit" if overlay else "upload")
+            return await self._switch(uid, key, new, directory, note)
+
+    async def add_packages(self, uid: int, key: str, packages: list[str]) -> dict:
+        """Append pip requirements as a new revision; the app installs them on its next start."""
+        if (not isinstance(packages, list) or not 1 <= len(packages) <= 32
+                or not all(isinstance(p, str) and PIP_SPEC.fullmatch(p) for p in packages)):
+            raise Problem("Expected package names such as requests==2.32.3 or yt-dlp[default]")
+        app = self.accounts.app(uid, key)
+        spec = json.loads(app["spec"])
+        if spec["kind"] != "python":
+            raise Problem("Pip packages apply to Python apps", 409)
+        path = self.engine.root / key / spec["_revision"] / "requirements.txt"
+        text = await asyncio.to_thread(lambda: path.read_text(encoding="utf-8") if path.is_file() else "")
+        have = {re.split(r"[\[<>=!~ ;]", line.strip(), maxsplit=1)[0].lower() for line in text.splitlines()}
+        lines = [line for line in text.splitlines() if line.strip()]
+        for package in packages:
+            name = re.split(r"[\[<>=!~ ;]", package, maxsplit=1)[0].lower()
+            if name in have:
+                lines = [line for line in lines
+                         if re.split(r"[\[<>=!~ ;]", line.strip(), maxsplit=1)[0].lower() != name]
+            lines.append(package)
+        return await self.update_source(uid, key, files={"requirements.txt": "\n".join(lines) + "\n"},
+                                        overlay=True)
 
     def revisions(self, uid: int, key: str) -> list[dict]:
         """List stored revisions, newest first."""

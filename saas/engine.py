@@ -37,7 +37,7 @@ COMMANDS = {
               "TMPDIR=/app/.pymanager/tmp python -m pip install --no-cache-dir --target .pymanager/libs "
               "-r requirements.txt && rm -rf .pymanager/tmp && "
               "cp requirements.txt .pymanager/requirements.txt || exit 1; fi && "
-              'exec env PYTHONPATH=/app/.pymanager/libs python -u "./$1"',
+              'exec env PYTHONPATH=/app/.pymanager/libs PATH="/app/.pymanager/libs/bin:$PATH" python -u "./$1"',
     "npm": "cd /app && " + COPY +
            "rm -rf .pymanager-tmp && mkdir -p .pymanager-tmp && export TMPDIR=/app/.pymanager-tmp "
            "npm_config_cache=/app/.pymanager-tmp/npm && "

@@ -48,10 +48,11 @@
   <input type="file" id="folder" webkitdirectory multiple hidden>
   <label id="sourceLabel">main.py</label><textarea id="source" aria-labelledby="sourceLabel" rows="7" spellcheck="false"></textarea>
   <small id="manifest"></small>
+  <label class="check" id="keepBox"><input type="checkbox" id="keep" checked> Keep the other files of the current version (requirements.txt, data files)</label>
  </div>
  <label id="envBox">Environment variables<textarea id="env" rows="3" placeholder="KEY=value, one per line" spellcheck="false" autocomplete="off"></textarea></label>
- <label class="check"><input type="checkbox" id="pg"> PostgreSQL database for this app (PG_HOST, PG_DATABASE, PG_USERNAME, PG_PASSWORD)</label>
- <label>Public HTTP port <input type="number" id="port" min="1024" max="65535" placeholder="Leave blank for a private app"></label>
+ <label class="check" id="pgBox"><input type="checkbox" id="pg"> PostgreSQL database for this app (PG_HOST, PG_DATABASE, PG_USERNAME, PG_PASSWORD)</label>
+ <label id="portBox">Public HTTP port <input type="number" id="port" min="1024" max="65535" placeholder="Leave blank for a private app"></label>
  <p id="notice"></p>
  <div id="validation" role="alert"></div>
  <button class="primary" id="save">Create application</button>
