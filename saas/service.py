@@ -25,7 +25,16 @@ ENV_PATTERNS = [re.compile(p) for p in (
     r"process\.env\.([A-Za-z_][A-Za-z0-9_]*)",
     r"process\.env\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]")]
 
+SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASS|PWD|CREDENTIAL|AUTH", re.I)
+
 log = logging.getLogger(__name__)
+
+
+def env_preview(name: str, value: str | None) -> str | None:
+    """Show a value to its owner, masking names that look like secrets."""
+    if value is None or not SECRET_NAME.search(name):
+        return value
+    return value[:2] + "•" * 6 + f" ({len(value)} chars)" if len(value) > 4 else "•" * 6
 
 
 class Service:
@@ -331,6 +340,14 @@ class Service:
             found = await asyncio.to_thread(self._scan_env, self.engine.root / key / revision)
             values.update({name: None for name in found if name not in values})
         return dict(sorted(values.items()))
+
+    async def env_view(self, uid: int, key: str) -> list[dict]:
+        """Variables for the Telegram and web controls; secret-looking values stay masked."""
+        postgres = bool(json.loads(self.accounts.app(uid, key)["spec"]).get("postgres"))
+        return [dict(name=name, set=value is not None, value=env_preview(name, value),
+                     secret=bool(SECRET_NAME.search(name)),
+                     auto=value is None and postgres and name.startswith("PG_"))
+                for name, value in (await self.environment(uid, key)).items()]
 
     @staticmethod
     def _scan_env(directory: Path) -> set[str]:

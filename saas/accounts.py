@@ -25,6 +25,10 @@ class Plan:
     stars: int
 
 
+SESSION_SECONDS = 30 * 86400
+SESSIONS_PER_USER = 5
+
+
 def digest(token: str) -> str:
     """Compute the lookup key for a random bearer secret."""
     return hashlib.sha256(token.encode()).hexdigest()
@@ -41,7 +45,6 @@ class Accounts:
         self.full = full
         self.pilot = pilot
         self.tickets = {}
-        self.sessions = {}
         if not 0 < prices[0] < prices[1] <= 10000:
             raise ValueError("Set increasing positive Stars prices up to 10000")
         self.plans = {
@@ -80,6 +83,8 @@ class Accounts:
             CREATE TABLE IF NOT EXISTS revisions(
                 app_id TEXT REFERENCES apps(id) ON DELETE CASCADE, revision TEXT NOT NULL,
                 created REAL NOT NULL, entry TEXT, note TEXT, PRIMARY KEY(app_id, revision));
+            CREATE TABLE IF NOT EXISTS sessions(
+                digest TEXT PRIMARY KEY, uid INTEGER NOT NULL REFERENCES users, expires REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS invoices(
                 payload TEXT PRIMARY KEY, uid INTEGER REFERENCES users,
                 tier TEXT, amount INTEGER, created INTEGER,
@@ -103,31 +108,43 @@ class Accounts:
         return token
 
     def exchange(self, ticket: str, now: float) -> str:
-        """Exchange a single-use ticket for a bounded browser session."""
+        """Exchange a single-use ticket for a 30-day browser session stored in SQLite."""
         uid, expires = self.tickets.pop(digest(ticket), (None, 0))
         if not uid or expires <= now or not self.allowed(uid):
-            raise Problem("Sign-in link expired. Request /web again.", 401)
-        self.sessions = {k: v for k, v in self.sessions.items() if v[1] > now and v[0] != uid}
+            raise Problem("Sign-in link expired. Press Web dashboard in the bot again.", 401)
         secret = secrets.token_urlsafe(32)
-        self.sessions[digest(secret)] = (uid, now + 8 * 3600)
+        with self.db:
+            self.db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
+            self.db.execute("INSERT INTO sessions(digest, uid, expires) VALUES(?,?,?)",
+                            (digest(secret), uid, now + SESSION_SECONDS))
+            # Several devices may stay signed in; drop the oldest beyond the limit.
+            self.db.execute("DELETE FROM sessions WHERE uid=? AND digest NOT IN (SELECT digest FROM sessions "
+                            "WHERE uid=? ORDER BY expires DESC LIMIT ?)", (uid, uid, SESSIONS_PER_USER))
         return secret
 
+    def end_session(self, secret: str) -> None:
+        """Sign one browser out."""
+        with self.db:
+            self.db.execute("DELETE FROM sessions WHERE digest=?", (digest(secret),))
+
     def rotate(self, uid: int, revoke: bool = False) -> str:
-        """Replace the sole API secret, invalidating any old value."""
-        self.sessions = {k: v for k, v in self.sessions.items() if v[0] != uid}
+        """Replace the sole API secret, invalidating any old value and all browser sessions."""
         self.tickets = {k: v for k, v in self.tickets.items() if v[0] != uid}
         token = secrets.token_urlsafe(32)
         with self.db:
+            self.db.execute("DELETE FROM sessions WHERE uid=?", (uid,))
             self.db.execute("UPDATE users SET token=? WHERE uid=?",
                             (None if revoke else digest(token), uid))
         return "" if revoke else token
 
     def authenticate(self, header: str, now: float | None = None) -> int:
-        """Resolve identity exclusively from a bearer credential."""
+        """Resolve identity exclusively from a bearer credential or session secret."""
         scheme, _, token = header.partition(" ")
-        uid, expiry = self.sessions.get(digest(token), (None, 0))
-        if scheme.lower() == "bearer" and uid and now is not None and expiry > now and self.allowed(uid):
-            return uid
+        if scheme.lower() == "bearer" and token and now is not None:
+            session = self.db.execute("SELECT uid FROM sessions WHERE digest=? AND expires>?",
+                                      (digest(token), now)).fetchone()
+            if session and self.allowed(session[0]):
+                return session[0]
         row = self.db.execute("SELECT uid FROM users WHERE token=?", (digest(token),)).fetchone()
         if scheme.lower() != "bearer" or not row or not self.allowed(row[0]):
             raise Problem("Invalid bearer token", 401)

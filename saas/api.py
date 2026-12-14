@@ -6,8 +6,16 @@ from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from .accounts import Problem, digest
+from .accounts import SESSION_SECONDS, Problem
 from .service import Service
+
+
+COOKIE = "pm_session"
+
+
+def _cookie(value: str, max_age: int) -> tuple[bytes, bytes]:
+    return (b"set-cookie", f"{COOKIE}={value}; Max-Age={max_age}; Path=/; HttpOnly; Secure; "
+                           f"SameSite=Strict".encode())
 
 
 class API:
@@ -48,7 +56,15 @@ class API:
     async def _dispatch(self, scope, receive):
         service = self.service
         path, method = scope["path"], scope["method"]
-        auth = dict(scope["headers"]).get(b"authorization", b"").decode("latin1")
+        headers = dict(scope["headers"])
+        auth = headers.get(b"authorization", b"").decode("latin1")
+        cookies = dict(part.strip().partition("=")[::2] for part in
+                       headers.get(b"cookie", b"").decode("latin1").split(";") if "=" in part)
+        if not auth and cookies.get(COOKIE):
+            # Browser session. SameSite=Strict plus a header that forms cannot send stops CSRF.
+            if method != "GET" and headers.get(b"x-pymanager") != b"1":
+                raise Problem("Missing X-PyManager header", 403)
+            auth = "Bearer " + cookies[COOKIE]
         if path == "/healthz" and method == "GET":
             if service.last_ok is None or service.clock() - service.last_ok > 30:
                 raise Problem("Reconciliation unavailable", 503)
@@ -68,11 +84,12 @@ class API:
             body = await self._body(receive)
             if not isinstance(body, dict) or not isinstance(body.get("ticket"), str):
                 raise Problem("Invalid sign-in request")
-            return 200, {"token": service.accounts.exchange(body["ticket"], now)}
-        uid = service.accounts.authenticate(auth, now)
+            secret = service.accounts.exchange(body["ticket"], now)
+            return 200, {"signed_in": True}, [_cookie(secret, SESSION_SECONDS)]
         if path == "/v1/session" and method == "DELETE":
-            service.accounts.sessions.pop(digest(auth.partition(" ")[2]), None)
-            return 200, {"signed_out": True}
+            service.accounts.end_session(auth.partition(" ")[2])
+            return 200, {"signed_out": True}, [_cookie("", 0)]
+        uid = service.accounts.authenticate(auth, now)
         if path == "/v1/dashboard" and method == "GET":
             data = service.cabinet(uid)
             keys = {a["id"] for a in data["apps"]}
@@ -119,8 +136,22 @@ class API:
             case "POST", ["", "v1", "apps", key, "rollback"]:
                 body = await self._body(receive)
                 return 200, await service.rollback(uid, key, body.get("revision") if isinstance(body, dict) else None)
-            case "GET", ["", "v1", "apps", key, ("logs" | "stats") as action]:
-                return 200, await service.action(uid, key, action)
+            case "GET", ["", "v1", "apps", key, "logs"]:
+                query = parse_qs(scope.get("query_string", b"").decode("latin1"))
+                tail = query.get("tail", ["60"])[0]
+                if not tail.isdigit() or not 0 < int(tail) <= 5000:
+                    raise Problem("tail must be 1-5000")
+                return 200, {"logs": await service.logs(uid, key, int(tail))}
+            case "GET", ["", "v1", "apps", key, "stats"]:
+                return 200, await service.action(uid, key, "stats")
+            case "GET", ["", "v1", "apps", key, "env"]:
+                return 200, await service.env_view(uid, key)
+            case "PATCH", ["", "v1", "apps", key, "env"]:
+                body = await self._body(receive)
+                if not isinstance(body, dict) or not isinstance(body.get("env"), dict) or not body["env"]:
+                    raise Problem("Expected {\"env\": {NAME: value or null}}")
+                app, restarted = await service.update_env(uid, key, body["env"])
+                return 200, dict(app=app, restarted=restarted)
         raise Problem("Route not found", 404)
 
     async def __call__(self, scope, receive, send):
@@ -133,8 +164,10 @@ class API:
                                              b"base-uri 'none'; object-src 'none'; form-action 'none'")]))
             await send(dict(type="http.response.body", body=body))
             return
+        extra = []
         try:
-            status, result = await self._dispatch(scope, receive)
+            status, result, *rest = await self._dispatch(scope, receive)
+            extra = rest[0] if rest else []
         except Problem as exc:
             status, result = exc.status, {"error": str(exc)}
         except Exception:
@@ -144,5 +177,5 @@ class API:
         data = result.encode() if metrics else json.dumps(result).encode()
         await send(dict(type="http.response.start", status=status, headers=[
             (b"content-type", b"text/plain; version=0.0.4" if metrics else b"application/json"),
-            (b"cache-control", b"no-store")]))
+            (b"cache-control", b"no-store"), *extra]))
         await send(dict(type="http.response.body", body=data))

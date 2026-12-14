@@ -70,7 +70,7 @@ def test_import_and_retry(accounts, snapshot):
     assert spec["entry"] == "pkg/job.py"
     assert (root / "main.py").read_text() == "print('other entry')"
     assert (root / "settings.json").read_text() == "mounted"
-    assert (root / "requirements.txt").read_text().splitlines() == ["shared-dep", "local-dep"]
+    assert (root / "requirements.txt").read_text().splitlines() == ["local-dep"]
     assert not (root / ".git").exists() and "secret-url" not in git["spec"]
     data = json.loads(script["spec"])
     assert data["env"] == {"BASE": "override", "URL": "hidden/path"}

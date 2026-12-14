@@ -90,6 +90,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Pin the controller to this commit's image. Portainer then recreates only
+      # the controller: re-pulling "latest" forces every service, PostgreSQL
+      # included, to be recreated and cuts the apps' database connections.
+      - name: Pin controller image to this commit
+        run: sed -i "s#ghcr.io/mrmigles/py-manager:latest#ghcr.io/mrmigles/py-manager:${GITHUB_SHA}#" docker-compose.yml
+
       - name: Deploy stack to Portainer
         uses: cssnr/portainer-stack-deploy-action@v1
         with:
@@ -100,7 +106,7 @@ jobs:
           type: file
           # Optional: pin the Portainer environment ID. Empty = first environment.
           endpoint: ${{ secrets.PORTAINER_ENDPOINT_ID }}
-          pull: true
+          pull: false
           prune: false
           # docker-compose.yml is a plain Compose stack, not a Swarm stack.
           standalone: true

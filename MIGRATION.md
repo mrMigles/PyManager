@@ -99,7 +99,7 @@ What is carried over:
 | Standalone script | Its own `.py` file becomes `main.py`. Sibling files in the shared scripts folder are not copied. |
 | Archive app | The whole app folder (without venv, caches, `.git`, `node_modules`) becomes the first version and is copied into `/app` on the first start. |
 | GitHub app | The Git checkout becomes the first version, the rest of the app folder is copied into `/app`, and Sync from Git keeps working. |
-| Dependencies | Shared requirements, `/pip` packages and the app's `requirements.txt` are combined. They are installed in the container on the first start. |
+| Dependencies | An app with its own `requirements.txt` gets only that file, as its 1.x virtual environment did. Scripts without one get the shared requirements and `/pip` packages. They are installed in the container on the first start, unpacked on the app's disk rather than in `/tmp`. |
 | Variables | Global values, then per-app values. References such as `$PG_HOST` are expanded once during the import. The old bot's own variables (`BOT_TOKEN`, admin passwords) are never passed to apps. |
 | PostgreSQL | The app keeps its database and credentials. `PG_HOST` is now `postgres` inside the app's network. Imported databases are never dropped, even if the app is deleted. |
 | Version history, logs | Not imported. New versions are recorded from now on. |

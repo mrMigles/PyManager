@@ -15,7 +15,6 @@ from .service import Service
 
 
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASS|PWD|CREDENTIAL|AUTH", re.I)
 LOG_TEXT = 3500
 
 
@@ -24,13 +23,11 @@ def keyboard(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[Button(title, callback_data=data) for title, data in row] for row in rows])
 
 
-def shown(name: str, value: str | None, postgres: bool) -> str:
-    """Render one variable; values of secret-looking names are masked."""
-    if value is None:
-        return "auto (PostgreSQL)" if postgres and name.startswith("PG_") else "<not set>"
-    if SECRET_NAME.search(name) and len(value) > 4:
-        return value[:2] + "•" * 6 + f" ({len(value)} chars)"
-    return value
+def shown(var: dict) -> str:
+    """Render one variable from Service.env_view."""
+    if var["auto"]:
+        return "auto (PostgreSQL)"
+    return var["value"] if var["set"] else "<not set>"
 
 
 class Cabinet:
@@ -115,7 +112,7 @@ class Cabinet:
                 await self._env_menu(uid, args[0], render)
             elif command == "envset" and len(args) == 2 and args[1].isdigit():
                 app = self.service.view(self.accounts.app(uid, args[0]))
-                names = list(await self.service.environment(uid, args[0]))
+                names = [v["name"] for v in await self.service.env_view(uid, args[0])]
                 if int(args[1]) >= len(names):
                     raise Problem("The variable list changed. Open Env again.")
                 name = names[int(args[1])]
@@ -268,12 +265,12 @@ class Cabinet:
 
     async def _env_menu(self, uid, key, reply, note: str = ""):
         app = self.service.view(self.accounts.app(uid, key))
-        env = await self.service.environment(uid, key)
-        lines = [f"{name} = {shown(name, value, app['postgres'])}" for name, value in env.items()]
+        env = await self.service.env_view(uid, key)
+        lines = [f"{v['name']} = {shown(v)}" for v in env]
         text = (note + "\n\n" if note else "") + f"🧪 Env • {app['name']}\n" + (
             "\n".join(lines) if lines else "No variables set or detected in the source.")
         text += "\nChanges restart a running app."
-        buttons = [("🔧 " + name, f"envset {key} {i}") for i, name in enumerate(env)]
+        buttons = [("🔧 " + v["name"], f"envset {key} {i}") for i, v in enumerate(env)]
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         await reply(text[-4000:], reply_markup=keyboard(*rows, [("➕ Add", "envadd " + key), ("⬅ Back", "show " + key)]))
 

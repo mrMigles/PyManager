@@ -27,18 +27,22 @@ def network(slot: int) -> ipaddress.IPv4Network:
 # last one copied, so files the app writes itself (databases, sessions, caches)
 # survive restarts, and updates only overwrite files that the new revision ships.
 # Python dependencies are cached in /app/.pymanager until requirements.txt changes.
+# Installers unpack into a scratch folder on the /app disk: /tmp is a small tmpfs.
 COPY = ('if [ "$(cat .pymanager-revision 2>/dev/null)" != "$PYMANAGER_REVISION" ]; then '
         'cp -R /source/. /app/ && printf %s "$PYMANAGER_REVISION" > .pymanager-revision; fi && ')
 COMMANDS = {
     "python": "cd /app && " + COPY +
               "if test -f requirements.txt && ! cmp -s requirements.txt .pymanager/requirements.txt; then "
-              "rm -rf .pymanager && mkdir -p .pymanager && "
-              "python -m pip install --no-cache-dir --target .pymanager/libs -r requirements.txt && "
+              "rm -rf .pymanager && mkdir -p .pymanager/tmp && "
+              "TMPDIR=/app/.pymanager/tmp python -m pip install --no-cache-dir --target .pymanager/libs "
+              "-r requirements.txt && rm -rf .pymanager/tmp && "
               "cp requirements.txt .pymanager/requirements.txt || exit 1; fi && "
               'exec env PYTHONPATH=/app/.pymanager/libs python -u "./$1"',
     "npm": "cd /app && " + COPY +
+           "rm -rf .pymanager-tmp && mkdir -p .pymanager-tmp && export TMPDIR=/app/.pymanager-tmp "
+           "npm_config_cache=/app/.pymanager-tmp/npm && "
            "if test -f package-lock.json; then npm ci --omit=dev --no-audit --no-fund; "
-           "else npm install --omit=dev --no-audit --no-fund; fi && exec npm start",
+           "else npm install --omit=dev --no-audit --no-fund; fi && rm -rf .pymanager-tmp && exec npm start",
 }
 APP_UID = 10001
 MAX_LOG_LINES = 5000
