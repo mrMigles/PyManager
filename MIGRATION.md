@@ -30,7 +30,7 @@ docker pull ghcr.io/mrmigles/py-manager:latest
 
 If 5433 or 8070 is taken on the host, set `PG_HOST_PORT` or `API_PORT` in the stack. If 8081 or 2020 are taken, free them first.
 
-Install the firewall rules from [deploy/worker.nft](deploy/worker.nft). They stop apps from opening connections to the host, private networks (including the old Compose network) and each other, allow outbound HTTP/HTTPS, and allow each app to reach PostgreSQL on 5432 only inside its own network.
+Install the firewall rules from [deploy/worker.nft](deploy/worker.nft). They allow outbound public IPv4 HTTP/HTTPS and IPv4 HTTPS (TCP 443) to the Docker host, block other host input, private networks (including the old Compose network) and connections between apps, and allow each app to reach PostgreSQL on 5432 only inside its own network. Host HTTPS services must authenticate requests because all apps can reach that port.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mrMigles/PyManager/main/deploy/worker.nft -o /etc/nftables.d/pymanager.nft
@@ -38,6 +38,14 @@ nft -c -f /etc/nftables.d/pymanager.nft
 nft -f /etc/nftables.d/pymanager.nft
 nft list table inet pymanager
 ```
+
+For an existing worker with the original firewall, apply the HTTPS exception without restarting any containers:
+
+```sh
+sudo nft 'insert rule inet pymanager input iifname "pm-*" meta nfproto ipv4 tcp dport 443 counter accept'
+```
+
+Run this once; also update the persistent `/etc/nftables.d/pymanager.nft` input chain with the same rule before the `pm-*` drop rule. This exception does not allow DNAT traffic forwarded to other private containers.
 
 Make sure the file is loaded at boot, for example with `include "/etc/nftables.d/*.nft"` in `/etc/nftables.conf` and `systemctl enable nftables`. Check that `nft list table inet pymanager` still shows the rules after a Docker restart.
 
@@ -104,7 +112,7 @@ What is carried over:
 | PostgreSQL | The app keeps its database and credentials. `PG_HOST` is now `postgres` inside the app's network. Imported databases are never dropped, even if the app is deleted. |
 | Version history, logs | Not imported. New versions are recorded from now on. |
 
-Limits per app: 5000 files and 100 MiB of source, 1 GiB RAM and 1 CPU on the owner's plan, outbound traffic only to public HTTP/HTTPS addresses. Apps that need other outbound ports or private addresses need an adjusted firewall.
+Limits per app: 5000 files and 100 MiB of source, 1 GiB RAM and 1 CPU on the owner's plan, outbound traffic to public IPv4 HTTP/HTTPS addresses and HTTPS on the Docker host. Apps that need other outbound ports or private addresses need an adjusted firewall.
 
 ## 4. Cut over
 
