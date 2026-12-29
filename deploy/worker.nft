@@ -6,6 +6,8 @@ table inet pymanager {
     chain input {
         type filter hook input priority -10; policy accept;
         iifname "pm-*" ct state established,related accept
+        # Allow apps to reach HTTPS services on this host (e.g. the TLS reverse proxy).
+        iifname "pm-*" meta nfproto ipv4 tcp dport 443 counter accept
         iifname "pm-*" drop
     }
     chain forward {
